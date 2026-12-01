@@ -7,6 +7,7 @@ leaves the machine.
 
 from __future__ import annotations
 
+import asyncio
 import http.server
 import json
 import threading
@@ -182,3 +183,21 @@ async def test_password_selector_fills_text_input(site, vault):
         assert await page.evaluate("document.querySelector('#note').value") == PASSWORD
     finally:
         await call("close_browser", browser_id="vault-e2e5")
+
+
+async def test_busy_page_after_login_is_not_reported_as_holding(site, vault):
+    """Secret filled, form submitted, then the app's page is busy (heavy data
+    load) for longer than one check takes: tools must wait for the page, not
+    claim a secret is on it."""
+    spawned = await call("spawn", url=f"{site}/login", browser_id="vault-e2e6", headless=True)
+    tab = spawned["tab_id"]
+    try:
+        out = await call("fill_secret", tab_id=tab, name="site", submit=True)
+        assert out["submitted"] is True
+        await call("wait_for", tab_id=tab, url_contains="/done", timeout_s=10)
+        await call("evaluate", tab_id=tab,
+                   expression="setTimeout(()=>{const e=Date.now()+7000;while(Date.now()<e);},50); 0")
+        await asyncio.sleep(0.3)  # let the busy loop start before the next check
+        assert (await call("evaluate", tab_id=tab, expression="2+2"))["result"] == 4
+    finally:
+        await call("close_browser", browser_id="vault-e2e6")

@@ -2664,10 +2664,14 @@ async def web_search(query: str, dorks: list[str] | None = None,
 # Vault — fill credentials the agent never sees (umbra.vault)
 # ═════════════════════════════════════════════════════════════════════════
 
-async def _hot_tabs_in(browser_id: str) -> list[str]:
+async def _hot_tabs_in(browser_id: str, *, busy_wait_s: float = 0,
+                       busy: list[str] | None = None) -> list[str]:
     """Tabs of this browser whose page still holds a filled secret. A page
     counts as holding it until its document is replaced AND no input carries
-    the value any more. Unreadable pages count as holding it (fail closed)."""
+    the value any more. Unreadable pages count as holding it (fail closed).
+    busy_wait_s: keep asking a page that doesn't answer (main thread busy,
+    e.g. mid data-load) this long before giving up; tabs given up on are
+    also listed in `busy`, so the refusal can say why."""
     holding: list[str] = []
     for tid, records in list(vault_guard.hot.items()):
         entry = _state["tabs"].get(tid)
@@ -2677,8 +2681,17 @@ async def _hot_tabs_in(browser_id: str) -> list[str]:
         if entry["browser_id"] != browser_id:
             continue
         values = [v for r in records for v in r["values"]]
+        deadline = time.monotonic() + busy_wait_s
         try:
-            st = await vault_fill.holds(entry["tab"], values)
+            while True:
+                try:
+                    st = await vault_fill.holds(entry["tab"], values)
+                    break
+                except asyncio.TimeoutError:
+                    if time.monotonic() >= deadline:
+                        if busy is not None:
+                            busy.append(tid)
+                        raise
         except Exception as e:  # noqa: BLE001
             if _is_dead_connection(e):
                 vault_guard.hot.pop(tid, None)
@@ -2703,7 +2716,14 @@ async def _vault_gate(tool: str, args: dict[str, Any]) -> None:
     bid = entry["browser_id"]
     injecting = vault_guard.is_injecting(tool, args)
     if vault_guard.hot and not vault_guard.allowed_while_hot(tool, args):
-        holding = await _hot_tabs_in(bid)
+        busy: list[str] = []
+        holding = await _hot_tabs_in(bid, busy_wait_s=30, busy=busy)
+        if busy:
+            raise ToolError(
+                f"refused: {', '.join(busy)} had a secret filled by fill_secret in this "
+                "browser and its page did not answer the check for 30s (page busy, "
+                "e.g. still loading). Fails closed. Retry once the page settles "
+                "(wait_for without a selector is allowed meanwhile).")
         if holding:
             raise ToolError(
                 f"refused: {', '.join(holding)} holds a secret filled by fill_secret. "
