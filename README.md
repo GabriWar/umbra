@@ -376,7 +376,8 @@ Match DSL: `url_pattern`, `url_regex`, `method`, `resource_type`, `header_match`
                   │  (zero mouse)       fill_form / current_state
                   │
                   ├─ input (CDP)        click_at / press_key / scroll / drag / hover /
-                  │  humanized          paste_text / select_option / wait_for / wait_for_text
+                  │  humanized          paste_text / select_option / wait_for / wait_for_text /
+                  │                     handle_dialog (alert / confirm / prompt)
                   │
                   ├─ extraction         extract_text / extract_links / grep_text / dom_query /
                   │  _untrusted=true    inspect_element / extract_markdown / clone_element

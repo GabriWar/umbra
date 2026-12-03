@@ -5,6 +5,7 @@
   Browser            spawn / close / list_tabs / switch_tab / navigate / back / forward / reload
   ARIA               aria_snapshot / aria_click / aria_type / find_by_text / fill_form / current_state
   Input (CDP)        click_at / press_key / scroll / paste_text / hover / select_option / drag / wait_for
+  Dialogs            handle_dialog (alert/confirm/prompt — calls return {"dialog":...} while one is open)
   Extraction         extract_markdown / extract_text / extract_links / grep_text / dom_query / inspect_element
   Files              upload_file / setup_downloads / wait_for_download / wait_for_text
   Visual             screenshot / screenshot_region
@@ -122,6 +123,10 @@ WAIT FOR SOMETHING
   → `wait_for`          selector / url / network-idle (programmatic)
   → `wait_for_text`     human-readable text appears (AJAX/SPA flows)
   → `wait_for_download` paired with `setup_downloads` + a download click
+
+NATIVE JS DIALOG (alert / confirm "Are you sure?" / prompt / beforeunload)
+  → any call returning `{"dialog": {...}}` means one is blocking the tab;
+    invisible to aria_snapshot/screenshot → `handle_dialog(tab_id, accept)`
 
 PAGE ACTING WEIRD / DEBUG
   → `get_console_logs`     JS errors, what page logged
@@ -1397,6 +1402,29 @@ async def press_key(tab_id: str, key: str, modifiers: list[str] | None = None) -
     Ex: press_key('t0', 'Enter') / press_key('t0', 'k', modifiers=['ctrl'])"""
     await tab_utils.press_key(_get_tab(tab_id), key, modifiers=modifiers)
     return _compact({"ok": True})
+
+
+@mcp.tool()
+async def handle_dialog(tab_id: str, accept: bool = True,
+                        prompt_text: str | None = None) -> dict[str, Any]:
+    """Answer a native JS dialog (alert / confirm / prompt / beforeunload).
+    accept=True clicks OK/Leave, False clicks Cancel. prompt_text fills a prompt().
+
+    These dialogs block the page and are invisible to aria_snapshot/screenshot.
+    Any tool call on a tab with one open returns `{"dialog": {...}}` instead of
+    hanging — answer it here, then carry on.
+
+    Ex: handle_dialog('t0') → {"ok":true,"handled":{"type":"confirm","message":"Are you sure?"},"accepted":true}
+    Ex: handle_dialog('t0', accept=False) → Cancel"""
+    import nodriver as uc
+    tab = _get_tab(tab_id)
+    dialog = getattr(tab, "_umbra_dialog", None)
+    if dialog is None:
+        return _compact({"ok": False, "why": "no JS dialog open on this tab"})
+    await tab.send(uc.cdp.page.handle_java_script_dialog(
+        accept=accept, prompt_text=prompt_text))
+    tab._umbra_dialog = None
+    return _compact({"ok": True, "handled": dialog, "accepted": accept})
 
 
 @mcp.tool()
@@ -2777,6 +2805,49 @@ def _note_user_interacted(result: Any) -> None:
             break
 
 
+_DIALOG_SAFE_TOOLS = {"handle_dialog", "close"}
+_DIALOG_ANY_TAB_TOOLS = {"batch", "script"}   # drive tabs without a tab_id arg
+
+
+def _open_dialog(args: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """(tab_id, dialog) for a JS dialog blocking this call's tab — or, for
+    tab-less calls like batch/script, any tab."""
+    tid = args.get("tab_id")
+    entries = ([(tid, _state["tabs"].get(tid))] if tid
+               else list(_state["tabs"].items()))
+    for t, entry in entries:
+        dialog = getattr((entry or {}).get("tab"), "_umbra_dialog", None)
+        if dialog:
+            return t, dialog
+    return None
+
+
+def _dialog_result(tab_id: str, dialog: dict[str, Any], *, during: bool) -> Any:
+    from fastmcp.tools.tool import ToolResult
+    note = (f"a JS {dialog['type']} dialog opened during this call and is blocking "
+            f"tab {tab_id}" if during else
+            f"a JS {dialog['type']} dialog is open and blocking tab {tab_id}")
+    data = {"ok": during, "dialog": {**dialog, "tab_id": tab_id},
+            "note": note + " — answer it with handle_dialog(tab_id, accept=True|False)"}
+    return ToolResult(structured_content=data)
+
+
+async def _call_watching_dialogs(context: Any, call_next: Any) -> Any:
+    """Run the tool, but return early if a JS dialog opens mid-call: the call
+    is stuck until the dialog is answered, so it's left to finish detached."""
+    args = context.message.arguments or {}
+    task = asyncio.ensure_future(call_next(context))
+    while True:
+        done, _ = await asyncio.wait({task}, timeout=0.1)
+        if done:
+            return task.result()
+        hit = _open_dialog(args)
+        if hit:
+            task.add_done_callback(
+                lambda t: t.cancelled() or t.exception())
+            return _dialog_result(*hit, during=True)
+
+
 class _VaultMiddleware(Middleware):
     """Gate before every MCP/REST tool call; redact results and errors after."""
 
@@ -2785,7 +2856,14 @@ class _VaultMiddleware(Middleware):
         await _wait_for_human(msg.arguments or {})
         await _vault_gate(msg.name, msg.arguments or {})
         try:
-            result = await call_next(context)
+            args = msg.arguments or {}
+            if msg.name in _DIALOG_SAFE_TOOLS or not (
+                    "tab_id" in args or msg.name in _DIALOG_ANY_TAB_TOOLS):
+                result = await call_next(context)
+            elif hit := _open_dialog(args):
+                result = _dialog_result(*hit, during=False)
+            else:
+                result = await _call_watching_dialogs(context, call_next)
         except Exception as e:
             redacted = vault_guard.redact_text(str(e))
             if redacted != str(e):

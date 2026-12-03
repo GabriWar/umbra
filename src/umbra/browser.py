@@ -856,10 +856,32 @@ class StealthBrowser:
             except Exception:  # noqa: BLE001
                 pass
 
+        # Native alert/confirm/prompt/beforeunload dialogs block the renderer:
+        # every Runtime.evaluate hangs until one is answered, and none of it
+        # shows in the DOM or a CDP screenshot. Track it so the server can
+        # surface it and answer via Page.handleJavaScriptDialog.
+        tab._umbra_dialog = None
+
+        def on_dialog_open(event: Any) -> None:
+            tab._umbra_dialog = {
+                "type": str(getattr(event.type_, "value", event.type_)),
+                "message": (event.message or "")[:1000],
+                "url": (event.url or "")[:300],
+                "default_prompt": event.default_prompt,
+            }
+
+        def on_dialog_closed(_event: Any) -> None:
+            tab._umbra_dialog = None
+
         with contextlib.suppress(Exception):
             tab.add_handler(cdp.runtime.ConsoleAPICalled, on_console)
         with contextlib.suppress(Exception):
             tab.add_handler(cdp.network.RequestWillBeSent, on_request)
+        with contextlib.suppress(Exception):
+            tab.add_handler(cdp.page.JavascriptDialogOpening, on_dialog_open)
+            tab.add_handler(cdp.page.JavascriptDialogClosed, on_dialog_closed)
+        with contextlib.suppress(Exception):
+            await tab.send(cdp.page.enable())
 
     async def _wire_blocking(self, tab: Any) -> None:
         """Enable Fetch.enable interception and drop tracker / blocked-type requests.
