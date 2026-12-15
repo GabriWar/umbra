@@ -130,6 +130,32 @@ def _detect_chrome_version(chrome_path: str | None) -> str:
     return fallback
 
 
+def _ensure_display() -> None:
+    """Point a headed Chrome at the desktop when the server has no display env.
+
+    A server started from a tty/ssh/systemd session inherits no DISPLAY or
+    WAYLAND_DISPLAY, so a headed Chrome has nowhere to draw even though the
+    user's desktop is right there. Borrow the desktop's X server (XWayland
+    included) or, failing that, its Wayland socket.
+    """
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return
+    with contextlib.suppress(OSError):
+        xs = sorted(n for n in os.listdir("/tmp/.X11-unix") if re.fullmatch(r"X\d+", n))
+        if xs:
+            os.environ["DISPLAY"] = ":" + xs[0][1:]
+            log.info("no display in env — using X display %s", os.environ["DISPLAY"])
+            return
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    with contextlib.suppress(OSError):
+        ws = sorted(n for n in os.listdir(rt) if re.fullmatch(r"wayland-\d+", n))
+        if ws:
+            os.environ["WAYLAND_DISPLAY"] = ws[0]
+            log.info("no display in env — using Wayland socket %s", ws[0])
+            return
+    log.warning("headed Chrome requested but no X or Wayland display found")
+
+
 def _assert_profile_free(user_data_dir: str) -> None:
     """Refuse to launch on a profile another Chrome already holds.
 
@@ -707,6 +733,8 @@ class StealthBrowser:
             config._default_browser_args = [
                 a for a in config._default_browser_args if a.partition("=")[0] not in drops
             ]
+        if not opts.headless:
+            _ensure_display()
         log.info("Launching Chrome (headless=%s, args=%d)", opts.headless, len(flags))
         self._browser = await uc.start(config=config)
         # nodriver auto-creates a temp profile when user_data_dir=None and
