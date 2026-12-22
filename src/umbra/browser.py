@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
@@ -106,6 +107,9 @@ def _detect_chrome_version(chrome_path: str | None) -> str:
     if os.name == "nt":
         # On Windows `chrome.exe --version` prints nothing and opens a visible
         # browser window instead, so read the version from the exe's resource.
+        if not chrome_path:  # stock: the browser nodriver is about to launch
+            with contextlib.suppress(Exception):
+                chrome_path = uc.core.config.find_chrome_executable()
         version = _windows_exe_version(chrome_path) if chrome_path else None
         if version:
             return version
@@ -181,10 +185,23 @@ def _assert_profile_free(user_data_dir: str) -> None:
              user_data_dir)
 
 
+def _windows_platform_version(build: int) -> str:
+    """UA-CH platformVersion for a Windows build.
+
+    Chrome reports the UniversalApiContract version here, not the NT version:
+    13 and up means Windows 11.
+    """
+    for min_build, contract in ((26100, 19), (22621, 15), (22000, 14)):
+        if build >= min_build:
+            return f"{contract}.0.0"
+    return "10.0.0"
+
+
 def _build_ua(version: str) -> str:
-    """Linux Chrome UA matching the detected version. No 'HeadlessChrome'."""
+    """Chrome UA for this OS and the detected version. No 'HeadlessChrome'."""
+    system = "Windows NT 10.0; Win64; x64" if sys.platform == "win32" else "X11; Linux x86_64"
     return (
-        f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        f"Mozilla/5.0 ({system}) AppleWebKit/537.36 "
         f"(KHTML, like Gecko) Chrome/{version} Safari/537.36"
     )
 
@@ -197,6 +214,10 @@ def _ua_metadata(version: str) -> dict[str, Any]:
     single biggest cross-check detectors run.
     """
     major = version.split(".")[0]
+    platform, platform_version = "Linux", "6.8.0"
+    if sys.platform == "win32":
+        platform = "Windows"
+        platform_version = _windows_platform_version(sys.getwindowsversion().build)
     return {
         "brands": [
             {"brand": "Google Chrome", "version": major},
@@ -209,8 +230,8 @@ def _ua_metadata(version: str) -> dict[str, Any]:
             {"brand": "Not.A/Brand", "version": "24.0.0.0"},
         ],
         "fullVersion": version,
-        "platform": "Linux",
-        "platformVersion": "6.8.0",
+        "platform": platform,
+        "platformVersion": platform_version,
         "architecture": "x86",
         "model": "",
         "mobile": False,
