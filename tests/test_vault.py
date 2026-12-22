@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import stat
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,14 @@ from mcp.types import TextContent
 
 from umbra import server
 from umbra.vault import guard, store, unlock
+
+needs_unix_sockets = pytest.mark.skipif(sys.platform == "win32", reason="needs unix sockets")
+needs_sh = pytest.mark.skipif(sys.platform == "win32", reason="the fake CLI is a #! script")
+
+
+def assert_owner_only(path, mode=0o600):
+    if sys.platform != "win32":  # no POSIX permission bits there
+        assert stat.S_IMODE(path.stat().st_mode) == mode
 
 
 @pytest.fixture(autouse=True)
@@ -83,7 +92,7 @@ def test_local_vault_roundtrip_and_wrong_passphrase():
     v.put(store.Entry(name="github", origins=["https://github.com"],
                       username="me", password="hunter2-long"))
     path = store.vault_path()
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert_owner_only(path)
     assert "hunter2-long" not in path.read_text()
 
     again = store.LocalVault.open("correct horse battery")
@@ -139,6 +148,7 @@ def test_parse_bitwarden_export():
         store.parse_bitwarden_export(json.dumps({"encrypted": True}))
 
 
+@needs_sh
 def test_rbw_backend_with_fake_binary(tmp_path, monkeypatch):
     # Shape of `rbw get --raw` as of rbw 1.x. Not verified against a real rbw.
     raw = {"name": "GitHub", "data": {"username": "me", "password": "bw-pass-1",
@@ -208,12 +218,13 @@ def test_log_filter_redacts():
 def test_audit_has_no_values():
     guard.audit(entry="site", origin="https://a.com", result="filled")
     p = guard.audit_path()
-    assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    assert_owner_only(p)
     assert json.loads(p.read_text())["entry"] == "site"
 
 
 # ──────────────────────────── unlock socket ────────────────────────────
 
+@needs_unix_sockets
 async def test_unlock_refuses_listener_that_is_not_umbra(monkeypatch):
     # Any same-user process can create vault-<pid>.sock; the CLI must check
     # the real peer before sending the passphrase.
@@ -233,6 +244,7 @@ def test_is_umbra_server_reads_real_argv():
     assert unlock.is_umbra_server(os.getpid()) is False  # this is pytest
 
 
+@needs_unix_sockets
 async def test_unlock_socket_roundtrip(monkeypatch):
     monkeypatch.setattr(unlock, "is_umbra_server", lambda _pid: True)
     store.LocalVault.open("pp-long-enough", create=True).put(
@@ -426,6 +438,7 @@ def test_generated_password_shape():
     assert len(store.generate_password(4)) == 8
 
 
+@needs_sh
 def test_infisical_generate_resolve_list(fake_infisical):
     pw = store.create("inf:APP_WRITER", ["https://app.x.com"], "me+w@x.com", 20)
     e = store.resolve("inf:APP_WRITER")
@@ -440,6 +453,7 @@ def test_infisical_generate_resolve_list(fake_infisical):
         store.create("inf:APP_WRITER", ["https://app.x.com"], "", 20)
 
 
+@needs_sh
 def test_infisical_plain_value_is_not_an_entry(fake_infisical):
     (fake_infisical / "PLAIN").write_text("hunter2")
     with pytest.raises(store.VaultError, match="not an umbra entry"):
@@ -474,6 +488,7 @@ def test_local_generate_needs_unlock():
         store.create("app", ["https://app.x.com"], "", 20)
 
 
+@needs_sh
 async def test_secret_generate_tool_hides_password_and_writes_file(tmp_path, fake_infisical):
     out_file = tmp_path / "creds" / ".env.users"
     res = await server.mcp.call_tool("secret_generate", {
