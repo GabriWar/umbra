@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
@@ -106,6 +107,9 @@ def _detect_chrome_version(chrome_path: str | None) -> str:
     if os.name == "nt":
         # On Windows `chrome.exe --version` prints nothing and opens a visible
         # browser window instead, so read the version from the exe's resource.
+        if not chrome_path:  # stock: the browser nodriver is about to launch
+            with contextlib.suppress(Exception):
+                chrome_path = uc.core.config.find_chrome_executable()
         version = _windows_exe_version(chrome_path) if chrome_path else None
         if version:
             return version
@@ -181,12 +185,48 @@ def _assert_profile_free(user_data_dir: str) -> None:
              user_data_dir)
 
 
+def _windows_platform_version(build: int) -> str:
+    """UA-CH platformVersion for a Windows build.
+
+    Chrome reports the UniversalApiContract version here, not the NT version:
+    13 and up means Windows 11.
+    """
+    for min_build, contract in ((26100, 19), (22621, 15), (22000, 14)):
+        if build >= min_build:
+            return f"{contract}.0.0"
+    return "10.0.0"
+
+
 def _build_ua(version: str) -> str:
-    """Linux Chrome UA matching the detected version. No 'HeadlessChrome'."""
+    """Chrome UA for this OS and the detected version. No 'HeadlessChrome'."""
+    system = "Windows NT 10.0; Win64; x64" if sys.platform == "win32" else "X11; Linux x86_64"
     return (
-        f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        f"Mozilla/5.0 ({system}) AppleWebKit/537.36 "
         f"(KHTML, like Gecko) Chrome/{version} Safari/537.36"
     )
+
+
+def _ua_brands(version: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """(brands, fullVersionList) as Chrome itself builds them for this version.
+
+    The placeholder brand, its version and the order all depend on the major version:
+    see GenerateBrandVersionList in Chromium's components/embedder_support/user_agent_utils.cc.
+    """
+    major = version.split(".")[0]
+    seed = int(major)
+    chars = (" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_")
+    placeholder = f"Not{chars[seed % 11]}A{chars[(seed + 1) % 11]}Brand"
+    placeholder_version = ("8", "99", "24")[seed % 3]
+    order = ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))[seed % 6]
+
+    def ordered(placeholder_v: str, v: str) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = [{}, {}, {}]
+        for slot, brand, brand_v in zip(order, (placeholder, "Chromium", "Google Chrome"),
+                                        (placeholder_v, v, v)):
+            out[slot] = {"brand": brand, "version": brand_v}
+        return out
+
+    return ordered(placeholder_version, major), ordered(f"{placeholder_version}.0.0.0", version)
 
 
 def _ua_metadata(version: str) -> dict[str, Any]:
@@ -196,21 +236,17 @@ def _ua_metadata(version: str) -> dict[str, Any]:
     returns values consistent with the UA string. Mismatch here is the
     single biggest cross-check detectors run.
     """
-    major = version.split(".")[0]
+    brands, full_version_list = _ua_brands(version)
+    platform, platform_version = "Linux", ""  # Chrome sends no version on Linux
+    if sys.platform == "win32":
+        platform = "Windows"
+        platform_version = _windows_platform_version(sys.getwindowsversion().build)
     return {
-        "brands": [
-            {"brand": "Google Chrome", "version": major},
-            {"brand": "Chromium", "version": major},
-            {"brand": "Not.A/Brand", "version": "24"},
-        ],
-        "fullVersionList": [
-            {"brand": "Google Chrome", "version": version},
-            {"brand": "Chromium", "version": version},
-            {"brand": "Not.A/Brand", "version": "24.0.0.0"},
-        ],
+        "brands": brands,
+        "fullVersionList": full_version_list,
         "fullVersion": version,
-        "platform": "Linux",
-        "platformVersion": "6.8.0",
+        "platform": platform,
+        "platformVersion": platform_version,
         "architecture": "x86",
         "model": "",
         "mobile": False,
@@ -815,14 +851,21 @@ class StealthBrowser:
         # Network.setUserAgentOverride pins UA-CH values that getHighEntropyValues()
         # returns. Without this, the JS-side UA-CH may report a different version
         # from our --user-agent flag (Chrome computes UA-CH from internals, not
-        # from the flag). Send before any navigation runs.
-        if self._ua and self._ua_meta:
-            with contextlib.suppress(Exception):
+        # from the flag). Send before any navigation runs. Not for a caller's own
+        # user_agent: this metadata describes the local Chrome, not that UA.
+        if self._ua and self._ua_meta and not opts.user_agent:
+            try:
                 await tab.send(cdp.network.set_user_agent_override(
                     user_agent=self._ua,
-                    accept_language=opts.accept_languages,
-                    user_agent_metadata=cdp.emulation.UserAgentMetadata(**self._ua_meta),
+                    # Chrome adds the q-values itself here.
+                    accept_language=",".join(
+                        lang.split(";")[0].strip()
+                        for lang in opts.accept_languages.split(",")) or None,
+                    # from_json: nodriver's fields are snake_case, ours are CDP's names.
+                    user_agent_metadata=cdp.emulation.UserAgentMetadata.from_json(self._ua_meta),
                 ))
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not set the UA client hints: %s", e)
 
         if opts.timezone:
             with contextlib.suppress(Exception):
