@@ -74,6 +74,7 @@ def test_chrome_dies_when_its_server_is_killed(tmp_path):
         server.kill()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the sweep reads `ps`")
 def test_the_sweep_kills_only_abandoned_trees_and_their_dirs(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

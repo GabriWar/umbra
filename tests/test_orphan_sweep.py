@@ -6,6 +6,7 @@ Fake process table, no real Chrome.
 from __future__ import annotations
 
 import os
+import sys
 import time
 from types import SimpleNamespace
 
@@ -13,6 +14,8 @@ import pytest
 
 from umbra import server
 from umbra.vault import unlock
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the sweep reads `ps`")
 
 
 @pytest.fixture
