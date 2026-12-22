@@ -21,6 +21,11 @@ from umbra.vault import store
 
 
 def socket_dir() -> Path:
+    if not hasattr(os, "getuid"):
+        # Windows. OSError is what the server's lifespan already treats as
+        # "no unlock channel": it logs a warning and starts without it.
+        raise OSError("the vault unlock channel needs unix sockets, "
+                      "which are not available on this platform")
     base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
     d = Path(base) / f"umbra-{os.getuid()}"
     d.mkdir(mode=0o700, exist_ok=True)
