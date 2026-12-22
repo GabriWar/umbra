@@ -156,6 +156,47 @@ def _ensure_display() -> None:
     log.warning("headed Chrome requested but no X or Wayland display found")
 
 
+_LAUNCH_TIMEOUT = 30.0
+
+
+async def _start_chrome(browser: uc.Browser) -> None:
+    """Start Chrome, giving a slow one up to _LAUNCH_TIMEOUT to open its port.
+
+    nodriver polls the debug port for under 3 seconds and then raises "Failed to
+    connect to browser ... running as root", with Chrome still starting. On a
+    busy machine a headed Chrome routinely needs longer than that.
+    """
+    try:
+        await browser.start()
+        return
+    except Exception:
+        proc = browser._process
+        if proc is None or browser.info:  # never launched, or failed after connecting
+            raise
+    cfg = browser.config
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _LAUNCH_TIMEOUT
+    while proc.returncode is None and loop.time() < deadline:
+        try:
+            _, writer = await asyncio.open_connection(cfg.host, cfg.port)
+        except OSError:
+            await asyncio.sleep(0.1)
+            continue
+        writer.close()
+        # host/port are set by now, so with no process nodriver's start()
+        # connects to the running Chrome instead of launching another.
+        pid = browser._process_pid
+        browser._process = browser._process_pid = None
+        try:
+            await browser.start()
+        finally:
+            browser._process, browser._process_pid = proc, pid
+        return
+    if proc.returncode is not None:
+        raise RuntimeError(f"Chrome exited with code {proc.returncode} during startup")
+    raise RuntimeError(f"Chrome did not open its debug port within {_LAUNCH_TIMEOUT:.0f}s")
+
+
 def _assert_profile_free(user_data_dir: str) -> None:
     """Refuse to launch on a profile another Chrome already holds.
 
@@ -736,7 +777,7 @@ class StealthBrowser:
         if not opts.headless:
             _ensure_display()
         log.info("Launching Chrome (headless=%s, args=%d)", opts.headless, len(flags))
-        self._browser = await uc.start(config=config)
+        self._browser = uc.Browser(config)
         # nodriver auto-creates a temp profile when user_data_dir=None and
         # KILLS the chrome process on stop() but never rmtrees it (see
         # nodriver/core/browser.py:667). Track so we can clean on stop().
@@ -745,6 +786,17 @@ class StealthBrowser:
             with contextlib.suppress(Exception):
                 if not config.uses_custom_data_dir:
                     self._owned_profile_dir = config.user_data_dir
+        try:
+            await _start_chrome(self._browser)
+        except BaseException:
+            # The caller never gets this browser, so nobody else would stop it.
+            proc = self._browser._process
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+            await self.stop()
+            raise
         # Install stealth on the default tab opened at launch. Subsequent
         # navigations on this tab will re-run the payload (CDP guarantees that
         # for addScriptToEvaluateOnNewDocument).
