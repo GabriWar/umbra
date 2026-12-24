@@ -293,6 +293,10 @@ _BASE_FLAGS: tuple[str, ...] = (
     # Keep network in-process to avoid an extra service worker that some
     # detectors enumerate. Same behavior real Chrome has by default.
     "--enable-features=NetworkService,NetworkServiceInProcess",
+    # Without Vulkan, Cloudflare Turnstile fails a fresh profile with 600010
+    # before the checkbox ever shows (seen on Linux, Intel/Mesa); with it the
+    # challenge goes interactive and passes on a human click.
+    "--enable-features=Vulkan",
     # Behavioral: don't throttle backgrounded tabs (we automate them).
     "--disable-ipc-flooding-protection",
     "--disable-renderer-backgrounding",
