@@ -36,10 +36,12 @@ def test_windows_falls_back_without_launching(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="reads a Windows version resource")
 def test_windows_exe_version_reads_a_real_exe():
+    import os
     import re
 
-    # python.exe carries a version resource, like chrome.exe.
-    assert re.fullmatch(r"\d+\.\d+\.\d+\.\d+", browser._windows_exe_version(sys.executable))
+    # cmd.exe carries a version resource, like chrome.exe (a venv's python.exe may not).
+    exe = os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+    assert re.fullmatch(r"\d+\.\d+\.\d+\.\d+", browser._windows_exe_version(exe))
     assert browser._windows_exe_version(r"C:\does\not\exist.exe") is None
 
 

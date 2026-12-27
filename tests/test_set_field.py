@@ -43,6 +43,12 @@ FORM = """data:text/html,
 def loop():
     lp = asyncio.new_event_loop()
     yield lp
+    # nodriver's listener is still pending here. Closing the loop under it makes it
+    # retry forever, and pytest never exits.
+    pending = asyncio.all_tasks(lp)
+    for task in pending:
+        task.cancel()
+    lp.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
     lp.close()
 
 
@@ -53,8 +59,11 @@ def tab(loop):
     async def _start():
         br = await ctx.__aenter__()
         t = await br.new_tab(FORM)
-        await asyncio.sleep(0.4)
-        return t
+        for _ in range(100):  # a slow machine needs more than a fixed sleep
+            if await t.evaluate("!!(window.__seen && document.querySelector('form'))"):
+                return t
+            await asyncio.sleep(0.1)
+        pytest.fail("the form page did not load")
 
     t = loop.run_until_complete(_start())
     yield loop, t
