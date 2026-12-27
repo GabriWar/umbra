@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import time
 
 import pytest
@@ -12,6 +13,14 @@ from umbra import browser as browser_mod
 from umbra.browser import StealthBrowser, StealthOptions
 
 CHROME = shutil.which("google-chrome-stable") or shutil.which("chromium")
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the fake Chrome is a #! script")
+
+
+@pytest.fixture(autouse=True)
+def _use_the_fake_chrome(monkeypatch):
+    # CI sets UMBRA_NO_CLOAK, which wins over chromium=<path>.
+    monkeypatch.delenv("UMBRA_NO_CLOAK", raising=False)
 
 
 def _fake_chrome(tmp_path, body: str) -> str:
