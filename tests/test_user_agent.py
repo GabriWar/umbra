@@ -21,11 +21,11 @@ def test_windows(monkeypatch):
     assert (meta["platform"], meta["platformVersion"]) == ("Windows", "19.0.0")
 
 
-def test_linux_is_unchanged(monkeypatch):
+def test_linux(monkeypatch):
     monkeypatch.setattr(browser.sys, "platform", "linux")
     assert "(X11; Linux x86_64)" in browser._build_ua("150.0.1.2")
     meta = browser._ua_metadata("150.0.1.2")
-    assert (meta["platform"], meta["platformVersion"]) == ("Linux", "6.8.0")
+    assert (meta["platform"], meta["platformVersion"]) == ("Linux", "")
 
 
 @pytest.mark.parametrize("build,want", [
