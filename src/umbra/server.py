@@ -55,6 +55,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -3400,7 +3401,9 @@ async def script(code: str, timeout_s: float = 120) -> dict[str, Any]:
 # Stale-process cleanup
 # ═════════════════════════════════════════════════════════════════════════
 
-_UC_PREFIX = "/tmp/uc_"
+# nodriver's mkdtemp(prefix="uc_"): the temp dir is per user on Windows.
+_UC_PREFIX = (os.path.join(tempfile.gettempdir(), "uc_") if sys.platform == "win32"
+              else "/tmp/uc_")
 
 
 async def _close_tab_internal(tab_id: str) -> bool:
@@ -3452,6 +3455,22 @@ async def cleanup_stale_internal(idle_seconds: float) -> dict[str, Any]:
 _UC_DIR_GRACE_S = 120.0
 
 
+def _remove_unused_profiles() -> dict[str, Any]:
+    """Windows: rmtree the profile dirs no running Chrome owns. There is nothing to
+    kill: the job object (umbra.orphans) already ends Chrome with its server."""
+    from umbra.orphans import profile_in_use
+
+    removed: list[str] = []
+    now = time.time()
+    for udir in glob.glob(glob.escape(_UC_PREFIX) + "*"):
+        with contextlib.suppress(OSError):
+            if profile_in_use(udir) or now - os.path.getmtime(udir) < _UC_DIR_GRACE_S:
+                continue
+            shutil.rmtree(udir, ignore_errors=True)
+            removed.append(udir)
+    return {"killed_pids": [], "removed_dirs": removed}
+
+
 def _kill_orphan_chromes(*, include_self: bool = False) -> dict[str, Any]:
     """Kill leftover Chrome procs from dead umbra-server runs + rmtree their profile dirs.
 
@@ -3461,6 +3480,9 @@ def _kill_orphan_chromes(*, include_self: bool = False) -> dict[str, Any]:
     browsers. include_self=True counts this server's own leftovers as orphans
     (shutdown, after closing its browsers).
     """
+    if sys.platform == "win32":
+        return _remove_unused_profiles()
+
     from umbra.vault.unlock import is_umbra_server
 
     killed_pids: list[int] = []
@@ -3580,6 +3602,8 @@ def _sweep_abandoned() -> dict[str, Any]:
 
 def _start_abandoned_sweeper(interval_seconds: float) -> None:
     """Every `interval_seconds`, in a daemon thread (stdio servers have no GC loop)."""
+    if sys.platform == "win32":
+        return  # the job object leaves nothing to sweep
     import threading
 
     log = logging.getLogger("umbra.orphans")
