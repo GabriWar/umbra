@@ -138,6 +138,8 @@ def _ensure_display() -> None:
     user's desktop is right there. Borrow the desktop's X server (XWayland
     included) or, failing that, its Wayland socket.
     """
+    if os.name == "nt":  # no X/Wayland: windows open on the desktop directly
+        return
     if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
         return
     with contextlib.suppress(OSError):
