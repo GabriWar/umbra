@@ -8,7 +8,7 @@ import copy
 import html
 import json
 import re
-from bisect import bisect_right
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -195,17 +195,19 @@ _SECRET_WORD = {"pwd", "pass", "auth", "sid", "sig", "jwt", "otp", "totp", "pin"
 # Names that look secret and only describe one.
 _NOT_SECRET = re.compile(r"token_?type|(token|session|password)s?_?(count|length|limit|expiry|expires)"
                          r"|expires_?in|max_tokens", re.I)
+# Where a word can start, also right after an escape: %20ghp_…, \\nghp_…
+_START = r"(?:(?<![a-zA-Z0-9_%])|(?<=%[0-9a-fA-F]{2})|(?<=\\[nrt])|(?<=\\u[0-9a-fA-F]{4}))"
 _PATTERNS = [re.compile(p) for p in (
     r"eyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*",                                # JWT
-    r"(?i:\b(?:bearer|basic)\s+)[\w.~+/=-]{8,}",
-    r"\b(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_]?[\w-]{16,}",        # API keys by prefix
-    r"\bgh[pousr]_\w{20,}|\bgithub_pat_\w{20,}|\bglpat-[\w-]{16,}|\bxox[a-z]-[\w-]{10,}",
-    r"\bAKIA[A-Z0-9]{16}\b|\bAIza[\w-]{30,}",
-    r"(?<=://)[^/\s:@\"'<>]{0,64}:[^/\s@\"'<>]{1,256}(?=@)",               # user:password@
-    r"(?:\+|%2[Bb])\d{1,3}(?:[ +.-]|%20)?\(?\d{1,4}\)?(?:(?:[ +.-]|%20)?\d{2,4}){2,4}\b",             # +55 11 91234-5678
+    _START + r"(?i:(?:bearer|basic)\s+)[\w.~+/=-]{8,}",
+    _START + r"(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_]?[\w-]{16,}",        # API keys by prefix
+    _START + r"(?:gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}|xox[a-z]-[\w-]{10,})",
+    _START + r"(?:AKIA[A-Z0-9]{16}(?![a-zA-Z0-9_])|AIza[\w-]{30,})",
+    r"(?<=://)[^/\s@\"'<>?#]{1,320}(?=@)",                               # user:password@
+    r"(?:\+|%2[Bb])\d{1,3}(?:[ +.-]|%20)?\(?\d{1,4}\)?(?:(?:[ +.-]|%20)?\d{2,4}){2,4}(?![a-zA-Z0-9_])",             # +55 11 91234-5678
 )]
 _EMAIL = re.compile(r"(?<![\w.+-])(?:[\w.+-]|%2[Bb]){1,64}(?:@|%40|\\{1,16}u0040|&#0{0,5}64;)[\w-]{1,63}(?:\.[\w-]{1,63})+")
-_CARD = re.compile(r"(?<!\w)\d(?:(?:[ +-]|%20)?\d){12,18}\b")
+_CARD = re.compile(_START + r"\d(?:(?:[ +-]|%20)?\d){12,18}(?![a-zA-Z0-9_])")
 
 
 def _is_secret_name(name: str) -> bool:
@@ -276,15 +278,21 @@ class _Scrubber:
             end = stop
         return _scrub_text("".join([*out, text[end:]]))
 
-    def _cuts(self, text: str) -> list[tuple[int, int]]:
-        """Where `redact` matches. A match inside an email or a token takes all
-        of it along: what is left would no longer look like one."""
-        cuts = [m.span() for p in self._extra for m in p.finditer(text) if m[0]]
+    def _cuts(self, text: str, secrets: Iterable[str] = ()) -> list[tuple[int, int]]:
+        """Where `redact` matches, plus everything that looks like a secret and
+        any of `secrets` a match touches: none of them has to be recognised
+        again in what is left."""
+        cuts = _merge(m.span() for p in self._extra for m in p.finditer(text))
         if not cuts:
             return []
-        merged = _merge([*cuts, *_shapes(text)])
-        starts = [start for start, _ in merged]
-        return [merged[i] for i in sorted({bisect_right(starts, start) - 1 for start, _ in cuts})]
+        starts = [start for start, _ in cuts]
+        touched = []
+        for value in secrets:
+            for m in _any_encoding(value).finditer(text):
+                i = bisect_left(starts, m.end()) - 1  # the last cut starting before its end
+                if i >= 0 and cuts[i][1] > m.start():
+                    touched.append(m.span())
+        return _merge([*cuts, *_shapes(text), *touched])
 
     def _secret(self, name: str, value: str) -> str:
         self.names[name] += 1
@@ -301,21 +309,23 @@ class _Scrubber:
             return clean(text)
         self.names.clear()
         extra, self._extra = self._extra, ()  # what is there without any cut
+        seen, self.seen = self.seen, set()
         clean(text)
+        found, self.seen = self.seen, seen | self.seen
         self._extra = extra
         before = self.names.copy()
         self.names.clear()
-        out = clean(self._cut(text))
+        out = clean(self._cut(text, found - {"", MARK}))
         if before.keys() - {_JSON} and before - self.names:
             self.withheld += 1
             return MARK
         return out
 
-    def _cut(self, text: str) -> str:
+    def _cut(self, text: str, secrets: Iterable[str]) -> str:
         """All patterns look at the original, so none hides a match from another."""
         is_json = text.lstrip()[:1] in ("{", "[") and _is_json(text)
         out, end = [], 0
-        for start, stop in self._cuts(text):
+        for start, stop in self._cuts(text, secrets):
             cut, mark = text[start:stop], MARK
             if is_json and cut[0] == '"':  # took quotes along: put some back
                 if re.search(r'"\s{0,9}:', cut):
@@ -348,7 +358,8 @@ class _Scrubber:
             return self.text(url)
         fragment = self.pairs(parts.fragment) if "=" in parts.fragment else parts.fragment
         if "@" in parts.netloc:
-            self._secret("userinfo", parts.password or parts.username or "")
+            self._secret("userinfo", parts.password or "")
+            self.seen.update((parts.username or "", unquote(parts.username or "")))
         return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], self.text(parts.path),
                            self.pairs(parts.query), fragment))
 

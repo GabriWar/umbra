@@ -7,7 +7,7 @@ import html
 import json
 import re
 import time
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import pytest
 from hypothesis import given
@@ -323,10 +323,10 @@ def test_what_redact_matched_is_never_left_readable(name, ascii_only, spaced, de
     assert "Qx7" not in json.dumps(clean)
 
 
-def test_a_cut_that_breaks_the_json_around_a_secret_withholds_it():
+def test_a_cut_that_breaks_the_json_around_a_secret_takes_it_along():
     body = json.dumps({"password": json.dumps({"firm": "Silva", "k": "TAIL-7"}), "n": 1})
-    clean, report = har.sanitize(log(entry("http://a/1", body=body)), redact=[r'Silva[^"]*'])
-    assert "TAIL-7" not in json.dumps(clean) and report["withheld"] == 1
+    clean, _ = har.sanitize(log(entry("http://a/1", body=body)), redact=[r'Silva[^"]*'])
+    assert "TAIL-7" not in json.dumps(clean)
 
 
 @pytest.mark.parametrize(("url", "redact"), [
@@ -365,3 +365,48 @@ def test_no_cut_ever_leaves_part_of_a_secret(place, value, data):
     left = "".join([json.dumps(clean), *(har._body_text(x["response"]["content"]) for x in clean["log"]["entries"])])
     # Four characters in a row could be chance in "REDACTED" or the markup; six can't.
     assert recorded and not any(value[i:i + 6] in left for i in range(len(value) - 5))
+
+
+SHAPED = ["ana.souza@mail.example", "4539 1488 0343 6467", "4539148803436467", "+55 11 91234-5678", "ghp_" + "a1b2c3" * 6,
+          "AKIAQWERTYUIOPASDFGH", "sk-proj-" + "q9w8e7" * 4, "eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl"]
+AROUND = ["", " ", "\n", "=", ":", "(", "/", "é"]
+WRAPS = [lambda v: f"<p>{v}</p>", lambda v: json.dumps({"n": [1], "x": v}), lambda v: json.dumps({"i": json.dumps({"x": v})}),
+         lambda v: "a=1&x=" + quote(v, safe="") + "&b=2", lambda v: f"<script>f({json.dumps(v)})</script>"]
+
+
+def readable(clean):
+    """Everything someone could read out of it, escapes undone."""
+    parts = [json.dumps(clean)]
+    parts += [t for e in clean["log"]["entries"] for t in (e["request"]["url"], (e["request"]["postData"] or {}).get("text") or "",
+                                                           har._body_text(e["response"]["content"]) or "")]
+    return "\n".join(parts + [unquote(p) for p in parts])
+
+
+@given(value=st.sampled_from(SHAPED), before=st.sampled_from(AROUND), after=st.sampled_from([*AROUND, ". "]),
+       wrap=st.sampled_from(WRAPS), data=st.data())
+def test_no_cut_ever_leaves_part_of_personal_data(value, before, after, wrap, data):
+    text = wrap(f"hi{before or ' '}{value}{after or ' '}x")
+    start = data.draw(st.integers(0, len(text) - 1))
+    cut = text[start:data.draw(st.integers(start + 1, len(text)))]
+    clean, _ = har.sanitize(log(entry("http://a/1", "POST", text, text)), redact=[re.escape(cut)])
+    left = readable(clean)
+    assert not any(value[i:i + 6] in left for i in range(len(value) - 5))
+
+
+@given(value=st.text(ODD + "ab1", min_size=4, max_size=10).map(lambda s: "Zq7x" + s + "7xqZ"),
+       wrap=st.sampled_from([lambda v: f"<script>login({{token: {json.dumps(v)}}})</script>", lambda v: json.dumps({"password": v}),
+                             lambda v: json.dumps({"i": json.dumps({"password": v, "n": 1})}), lambda v: "a=1&password=" + quote(v, safe="")]),
+       data=st.data())
+def test_no_cut_ever_leaves_part_of_an_odd_secret(value, wrap, data):
+    text = wrap(value)
+    start = data.draw(st.integers(0, len(text) - 1))
+    cut = text[start:data.draw(st.integers(start + 1, len(text)))]
+    clean, _ = har.sanitize(log(entry("http://a/1", "POST", text, text)), redact=[re.escape(cut)])
+    left = readable(clean)
+    assert "Zq7x" not in left and "7xqZ" not in left
+
+
+def test_url_credentials_leave_with_the_user_name():
+    clean, _ = har.sanitize(log(entry("http://tokuser-77:pw-secret@shop/x", body="see http://tokuser-77:pw-secret@shop/ by tokuser-77")),
+                            redact=["@"])
+    assert "-77" not in json.dumps(clean) and "pw-secret" not in json.dumps(clean)
