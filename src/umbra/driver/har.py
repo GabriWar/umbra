@@ -290,11 +290,9 @@ class _Scrubber:
                     if clean == doc:
                         return text
                     out = json.dumps(clean, ensure_ascii=False)
-                    # Written as \u003c, it was protecting the markup or script
-                    # around it. These only occur inside JSON strings.
+                    # The same JSON, and safe in whatever markup or script holds it.
                     for char in "<>&'\u2028\u2029":
-                        if char not in text:
-                            out = out.replace(char, f"\\u{ord(char):04x}")
+                        out = out.replace(char, f"\\u{ord(char):04x}")
                     return out
             if re.fullmatch(r"[\w.\[\]%+-]+=[^\s<>]*", text):
                 return self.pairs(text)
@@ -348,6 +346,28 @@ def scrub_body(text: str) -> str:
     return _Scrubber().body(text)
 
 
+def _any_encoding(secret: str) -> re.Pattern[str]:
+    """Matches it raw or with any of its characters in JSON, URL or HTML escapes."""
+    out = []
+    for char in secret:
+        if char.isascii() and (char.isalnum() or char in "-_"):
+            out.append(char)
+            continue
+        units = char.encode("utf-16-be").hex()
+        forms = [re.escape(char), re.escape(quote(char, safe="")), f"%{ord(char):02x}", re.escape(html.escape(char)),
+                 f"&#0*{ord(char)};", f"&#x0*{ord(char):x};",
+                 "".join(rf"\\+u{units[i:i + 4]}" for i in range(0, len(units), 4))]
+        if char in "\"'/\\":
+            forms.append(r"\\+" + re.escape(char))
+        elif char in "\n\r\t":
+            forms.append(r"\\+" + {"\n": "n", "\r": "r", "\t": "t"}[char])
+        elif char == " ":
+            forms.append(r"\+")
+        # Longest first: "&" must not win over "&amp;".
+        out.append("(?i:" + "|".join(sorted(set(forms), key=len, reverse=True)) + ")")
+    return re.compile("".join(out))
+
+
 def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict[str, Any], dict[str, int]]:
     """A copy that is safer to commit, plus what could not be checked.
 
@@ -358,6 +378,11 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
     scrub = _Scrubber()
     extra = [re.compile(p) for p in redact or []]
     binary = 0
+
+    def body(text: str) -> str:
+        for pattern in extra:  # here as well: cleaning may escape what it matches
+            text = pattern.sub(MARK, text)
+        return scrub.body(text)
 
     def headers(items: list[dict[str, str]]) -> list[dict[str, str]]:
         kept = []
@@ -388,7 +413,7 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
             resp["redirectURL"] = scrub.url(resp["redirectURL"])
         post = req.get("postData") or {}
         if post.get("text"):
-            post["text"] = scrub.body(post["text"])
+            post["text"] = body(post["text"])
             req["bodySize"] = len(post["text"].encode())
         for p in post.get("params") or []:
             p["value"] = scrub.value(p["name"], p.get("value") or "")
@@ -397,13 +422,13 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
             text = _body_text(content)
             if text is None:
                 binary += 1
-            elif (clean := scrub.body(text)) != text or content.get("encoding"):
+            elif (clean := body(text)) != text or content.get("encoding"):
                 _put_text(content, clean)  # as plain text, so that the sweep below sees it too
 
     # Longest first, or a short secret inside a long one would split it.
     # Under 6 characters it would hit ordinary text ("1", "true").
-    copies = sorted({form for v in scrub.seen if len(v) >= 6 and v != MARK
-                     for form in (v, quote(v, safe=""), json.dumps(v)[1:-1])}, key=len, reverse=True)
+    copies = [_any_encoding(v) for v in sorted(scrub.seen, key=len, reverse=True)
+              if len(v) >= 6 and v != MARK]
 
     def sweep(node: Any) -> Any:
         if isinstance(node, dict):
@@ -412,9 +437,7 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
         if isinstance(node, list):
             return [sweep(v) for v in node]
         if isinstance(node, str):
-            for secret in copies:
-                node = node.replace(secret, MARK)
-            for pattern in extra:
+            for pattern in (*copies, *extra):
                 node = pattern.sub(MARK, node)
         return node
 

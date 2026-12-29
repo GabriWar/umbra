@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 import time
 from urllib.parse import quote
@@ -181,5 +182,31 @@ def test_cleaning_never_unescapes_markup(page):
     clean = har.scrub_body(page)
     assert "SECRET" not in clean and "bio" in clean
     for char in "<>'":
-        assert clean.count(char) == page.count(char)
+        assert clean.count(char) <= page.count(char)
     assert clean.count('"') == page.count('"')
+
+
+def test_mixed_and_slash_escapes_stay_safe():
+    clean = har.scrub_body(r"""{"token":"SECRET","a":"<b>","b":"\u003c/script\u003e","c":"<\/script>"}""")
+    assert "<" not in clean
+    assert json.loads(clean) == {"token": "REDACTED", "a": "<b>", "b": "</script>", "c": "</script>"}
+
+
+ODD = "&<é \"'/\\+%\U0001f600"
+
+
+@given(value=st.text(ODD + "ab1", min_size=8, max_size=20).map(lambda s: "Zq7" + s + "7qZ"))
+def test_a_secret_with_odd_characters_leaves_no_copy(value):
+    forms = [json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], quote(value, safe=""),
+             quote(value, safe="").lower().replace("zq7", "Zq7").replace("7qz", "7qZ"), html.escape(value), value]
+    forms.append(forms[0].replace("&", r"\u0026").replace("<", r"\u003C"))
+    clean, _ = har.sanitize(log(
+        entry("http://a/1", "POST", json.dumps({"password": value})),
+        entry("http://a/2", body=json.dumps({"note": value, "email": "a@b.co"})),
+        *(entry("http://a/3", body=f"<p>{form}</p>") for form in forms)))
+    assert "Zq7" not in json.dumps(clean)
+
+
+def test_redact_sees_the_body_as_recorded():
+    clean, _ = har.sanitize(log(entry("http://a/1", body='{"token":"SECRET","firm":"Silva & Co"}')), redact=["Silva & Co"])
+    assert "Silva" not in json.dumps(clean)
