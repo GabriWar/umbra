@@ -33,6 +33,7 @@ from umbra.nodriver_patch import apply as _apply_nodriver_patches
 from umbra.orphans import install_pdeathsig as _install_pdeathsig
 from umbra.stealth.blocklist import is_blocked
 from umbra.stealth.inject import install as install_stealth
+from umbra.tailscale import ExitNode
 
 
 # Chrome dies with this server however it ends (SIGKILL, a closed SSH session): no
@@ -450,6 +451,7 @@ class StealthOptions:
 
     # Network
     proxy: str | None = None       # e.g. "http://user:pass@host:port" or "socks5://..."
+    exit_node: str | None = None   # Tailscale exit node, see umbra.tailscale
     block_trackers: bool = True
     block_resources: tuple[str, ...] = ()  # e.g. ("Image", "Media", "Font") for fast scraping
 
@@ -530,6 +532,7 @@ class StealthBrowser:
         self._pool_browser_id: str | None = None
         self._pool_entry: Any = None      # ProxyEntry held for this session
         self._proxy_creds: tuple[str, str] | None = None  # (user, pass) for CDP auth
+        self._exit_node: ExitNode | None = None
         # Set during start() — True when chrome_path was resolved from cloak
         # cache (or env). Read by _configure_tab → inject.install to skip JS
         # shims that overlap with cloak's native patches.
@@ -551,6 +554,8 @@ class StealthBrowser:
         """
         b = self._browser
         if b is None or b.stopped:
+            return False
+        if self._exit_node is not None and not self._exit_node.is_alive():
             return False
         return bool(b.tabs)
 
@@ -665,6 +670,19 @@ class StealthBrowser:
         return None
 
     async def start(self) -> uc.Browser:
+        if not self.options.exit_node:
+            return await self._launch()
+        if self.options.proxy or self.options.proxy_pool is not None:
+            raise ValueError("exit_node and proxy can't be combined")
+        self._exit_node = ExitNode(self.options.exit_node, self.options.tab_group or "browser")
+        try:
+            await self._exit_node.start()
+            return await self._launch()
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def _launch(self) -> uc.Browser:
         opts = self.options
         flags: list[str] = list(_BASE_FLAGS)
 
@@ -744,6 +762,10 @@ class StealthBrowser:
                 self._proxy_creds = (user, entry.password)
             log.info("proxy pool acquired entry %s (country=%s)",
                      entry.id, entry.country or "?")
+        elif self._exit_node is not None:
+            flags.append(f"--proxy-server={self._exit_node.proxy}")
+            # WebRTC's UDP can't use the proxy and would show the real address.
+            flags.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
         elif opts.proxy:
             # Chrome's --proxy-server doesn't accept inline `user:pass@`. If
             # we pass a creds-bearing URL it silently fails the CONNECT and
@@ -1089,6 +1111,9 @@ class StealthBrowser:
             self._browser = None
             self._tabs.clear()
             self._launch_tab = None
+        if self._exit_node is not None:
+            await self._exit_node.stop()
+            self._exit_node = None
         # rmtree nodriver-created temp profile (it doesn't, see start()).
         owned = getattr(self, "_owned_profile_dir", None)
         if owned:

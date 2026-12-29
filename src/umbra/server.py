@@ -454,6 +454,10 @@ async def _get_or_create_browser(browser_id: str | None,
         with contextlib.suppress(Exception):
             await existing.stop()
         del _state["browsers"][browser_id]
+        # Relaunched under the same id, it must not come back on the real IP.
+        opts = opts or StealthOptions(headless=True, low_memory=True)
+        if existing.options.exit_node and not opts.proxy and opts.proxy_pool is None:
+            opts.exit_node = opts.exit_node or existing.options.exit_node
     if browser_id not in _state["browsers"]:
         if opts is not None and opts.chromium == "extension":
             from umbra.bridge.browser import ExtensionBrowser
@@ -570,6 +574,7 @@ async def spawn(
     profile_directory: str | None = None,
     extensions: list[str] | None = None,
     extra_args: list[str] | None = None,
+    exit_node: str | None = None,
 ) -> dict[str, Any]:
     """Open stealth tab. browser_id='alice'=isolated Chrome (own cookies/identity, ~1.5s boot).
     For same-identity new pages prefer `navigate` (cheaper). stealth_mode='minimal'
@@ -592,6 +597,13 @@ async def spawn(
     Ex: spawn('https://news.ycombinator.com') → {"tab_id":"t0","browser_id":"default","url":"..."}
     Ex: spawn('about:blank', browser_id='alice', proxy='http://1.2.3.4:8080')
     Ex: spawn(use_proxy_pool=True, proxy_country='US', browser_id='scraper-1')
+
+    `exit_node='home-lisbon'`: send this browser's traffic out of a Tailscale exit
+    node (name, IP or 'auto:any'), each browser_id with its own. Joins the tailnet
+    as a temporary device; the machine's own Tailscale is untouched. spawn fails
+    rather than fall back to the real IP, and the browser loses its connection
+    within seconds if the node is removed from the tailnet. Needs UMBRA_TS_AUTHKEY, set by the user.
+    Only the browser: `tls_fetch` and HTTP `web_search` still use the machine's IP.
 
     `user_data_dir`: launch on an EXISTING Chrome profile, so the session
     arrives already logged in (plus its cookies, history and extensions).
@@ -630,7 +642,7 @@ async def spawn(
         unusable = [name for name, value in {
             "proxy": proxy, "use_proxy_pool": use_proxy_pool, "user_agent": user_agent,
             "user_data_dir": user_data_dir, "profile_directory": profile_directory,
-            "extensions": extensions, "extra_args": extra_args,
+            "extensions": extensions, "extra_args": extra_args, "exit_node": exit_node,
             "stealth_mode": stealth_mode != "minimal"}.items() if value]
         if unusable:
             raise ToolError(f"chromium='extension' drives a Chrome that is already running; "
@@ -649,8 +661,15 @@ async def spawn(
         profile_directory=profile_directory,
         extensions=list(extensions or []),
         extra_args=list(extra_args or []),
-        tab_group=browser_id or "default",
+        tab_group=browser_id or "default", exit_node=exit_node,
     )
+    running = _state["browsers"].get(browser_id or "default")
+    if exit_node and running is not None and running.is_alive() and running.options.exit_node != exit_node:
+        # Its proxy was fixed at launch: going on would use the wrong address.
+        raise ToolError(f"browser_id {browser_id or 'default'!r} is already running with "
+                        f"exit_node={running.options.exit_node!r}; use another browser_id")
+    if exit_node and (proxy or use_proxy_pool):
+        raise ToolError("exit_node and proxy can't be combined")
     bid, browser = await _get_or_create_browser(browser_id, opts)
     # Off the critical path: a weekly look for newer cloak/extension builds.
     # Whatever it finds lands for the NEXT spawn — this one never waits.
@@ -668,6 +687,8 @@ async def spawn(
             "tags": list(e.tags),
             "health": round(e.health, 3),
         }
+    if browser.options.exit_node:
+        out["exit_node"] = browser.options.exit_node
     hint = _updates.umbra_update_hint()
     if hint:
         out["umbra_update"] = hint
