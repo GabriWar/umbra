@@ -231,3 +231,24 @@ def test_a_secret_full_of_backslashes_is_searched_quickly(value):
         pattern.sub("", body)
     assert time.perf_counter() - start < 5
     assert pattern.sub("", json.dumps(json.dumps(value))).strip('\\"') == ""
+
+
+@pytest.mark.parametrize("body", ['{"token":"SECRET","firm":"Silva & Co","n":[1,2]}', '{"token": "SECRET", "firm": "Silva & Co"}'])
+def test_redact_may_span_names_and_values(body):
+    clean, report = har.sanitize(log(entry("http://a/1", body=body)), redact=[r'"firm":\s*"[^"]*"'])
+    text = clean["log"]["entries"][0]["response"]["content"]["text"]
+    assert "Silva" not in text and "SECRET" not in text and "bodies_withheld" not in report
+
+
+def test_a_match_that_got_lost_withholds_the_body():
+    body = '{"token":"SECRET",\n  "firm":"Silva \\u0026 Co"}'
+    clean, report = har.sanitize(log(entry("http://a/1", "POST", body, body)), redact=[r"Silva \\u0026 Co"])
+    e = clean["log"]["entries"][0]
+    assert e["request"]["postData"]["text"] == e["response"]["content"]["text"] == "REDACTED"
+    assert report["bodies_withheld"] == 2
+
+
+def test_redact_inside_a_secret_withholds_nothing():
+    clean, report = har.sanitize(log(entry("http://a/1", body='{"password":"ana-1990","n":1}')), redact=["ana"])
+    assert clean["log"]["entries"][0]["response"]["content"]["text"] == '{"password":"REDACTED","n":1}'
+    assert "bodies_withheld" not in report
