@@ -12,7 +12,7 @@ from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
@@ -203,7 +203,7 @@ _PATTERNS = [re.compile(p) for p in (
     _START + r"(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_]?[\w-]{16,}",        # API keys by prefix
     _START + r"(?:gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}|xox[a-z]-[\w-]{10,})",
     _START + r"(?:AKIA[A-Z0-9]{16}(?![a-zA-Z0-9_])|AIza[\w-]{30,})",
-    r"(?<=://)[^/\s@\"'<>?#]{1,320}(?=@)",                               # user:password@
+    r"(?<=://)(?:[^/\s:@\"'<>?#]{0,64}:[^/\s@\"'<>]{1,256}|[^/\s@\"'<>?#]{1,320})(?=@)",  # user:password@
     r"(?:\+|%2[Bb])\d{1,3}(?:[ +.-]|%20)?\(?\d{1,4}\)?(?:(?:[ +.-]|%20)?\d{2,4}){2,4}(?![a-zA-Z0-9_])",             # +55 11 91234-5678
 )]
 _EMAIL = re.compile(r"(?<![\w.+-])(?:[\w.+-]|%2[Bb]){1,64}(?:@|%40|\\{1,16}u0040|&#0{0,5}64;)[\w-]{1,63}(?:\.[\w-]{1,63})+")
@@ -263,8 +263,9 @@ class _Scrubber:
     """`seen` collects what stood under a secret name, so that the same value
     can be removed wherever else it turns up."""
 
-    def __init__(self, extra: Iterable[re.Pattern[str]] = ()) -> None:
+    def __init__(self, extra: Iterable[re.Pattern[str]] = (), known: Iterable[str] = ()) -> None:
         self.seen: set[str] = set()
+        self._known = frozenset(known)  # secrets from anywhere in the HAR
         self._extra = tuple(extra)
         self.names: Counter[str] = Counter()  # secrets found, by name
         self.withheld = 0
@@ -315,7 +316,7 @@ class _Scrubber:
         self._extra = extra
         before = self.names.copy()
         self.names.clear()
-        out = clean(self._cut(text, found - {"", MARK}))
+        out = clean(self._cut(text, (found | self._known) - {"", MARK}))
         if before.keys() - {_JSON} and before - self.names:
             self.withheld += 1
             return MARK
@@ -454,6 +455,7 @@ def scrub_body(text: str) -> str:
     return _Scrubber().body(text)
 
 
+@lru_cache(4096)
 def _any_encoding(secret: str) -> re.Pattern[str]:
     """Matches it raw or with any of its characters in JSON, URL or HTML escapes."""
     out = []
@@ -486,9 +488,16 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
     Removed: cookies, Authorization, values under secret-looking names (headers,
     query, JSON, forms, inline scripts) and every other copy of them, tokens and
     API keys by shape, emails, card numbers, +country phone numbers, `redact`."""
-    out = copy.deepcopy(har)
     extra = [re.compile(p) for p in redact or []]
-    scrub = _Scrubber(extra)
+    # A cut may go through a copy of a secret that only another entry names.
+    known = _sanitize(har, [], ())[2] if extra else ()
+    return _sanitize(har, extra, known)[:2]
+
+
+def _sanitize(har: dict[str, Any], extra: list[re.Pattern[str]], known: Iterable[str],
+              ) -> tuple[dict[str, Any], dict[str, int], set[str]]:
+    out = copy.deepcopy(har)
+    scrub = _Scrubber(extra, known)
     binary = 0
 
     def headers(items: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -535,8 +544,8 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
 
     # Longest first, or a short secret inside a long one would split it.
     # Under 6 characters it would hit ordinary text ("1", "true").
-    copies = [_any_encoding(v) for v in sorted(scrub.seen, key=len, reverse=True)
-              if len(v) >= 6 and v != MARK]
+    secrets = {v for v in scrub.seen | set(known) if len(v) >= 6 and v != MARK}
+    copies = [_any_encoding(v) for v in sorted(secrets, key=len, reverse=True)]
 
     def sweep(node: Any) -> Any:
         if isinstance(node, dict):
@@ -558,4 +567,4 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
             resp["headers"] = [h for h in resp["headers"] if h["name"].lower() != "content-length"]
     out.setdefault("log", {})["_sanitized"] = True
     return out, {"values_removed": len(scrub.seen), "binary_bodies_unchecked": binary,
-                 **({"withheld": scrub.withheld} if scrub.withheld else {})}
+                 **({"withheld": scrub.withheld} if scrub.withheld else {})}, secrets

@@ -368,7 +368,7 @@ def test_no_cut_ever_leaves_part_of_a_secret(place, value, data):
 
 
 SHAPED = ["ana.souza@mail.example", "4539 1488 0343 6467", "4539148803436467", "+55 11 91234-5678", "ghp_" + "a1b2c3" * 6,
-          "AKIAQWERTYUIOPASDFGH", "sk-proj-" + "q9w8e7" * 4, "eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl"]
+          "AKIA" + "QWERTYUIOPASDFGH", "sk-proj-" + "q9w8e7" * 4, "eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl"]
 AROUND = ["", " ", "\n", "=", ":", "(", "/", "é"]
 WRAPS = [lambda v: f"<p>{v}</p>", lambda v: json.dumps({"n": [1], "x": v}), lambda v: json.dumps({"i": json.dumps({"x": v})}),
          lambda v: "a=1&x=" + quote(v, safe="") + "&b=2", lambda v: f"<script>f({json.dumps(v)})</script>"]
@@ -410,3 +410,21 @@ def test_url_credentials_leave_with_the_user_name():
     clean, _ = har.sanitize(log(entry("http://tokuser-77:pw-secret@shop/x", body="see http://tokuser-77:pw-secret@shop/ by tokuser-77")),
                             redact=["@"])
     assert "-77" not in json.dumps(clean) and "pw-secret" not in json.dumps(clean)
+
+
+@pytest.mark.parametrize("login", ["bob:pw#TAIL-77", "bob:pw?x=TAIL-77", "tok-TAIL-77"])
+@pytest.mark.parametrize("redact", [None, ["site"], ["pw"], ["tok"]])
+def test_url_logins_with_odd_passwords(login, redact):
+    clean, _ = har.sanitize(log(entry("http://a/1", body=f"<p>http://{login}@site/x</p>")), redact=redact)
+    assert "TAIL-77" not in json.dumps(clean)
+
+
+@given(place=st.sampled_from(sorted(PLACES)), value=secret, named_first=st.booleans(), data=st.data())
+def test_no_cut_leaves_part_of_a_copy_named_elsewhere(place, value, named_first, data):
+    text = json.dumps({"note": f"hi {value} x"})
+    start = data.draw(st.integers(0, len(text) - 1))
+    cut = text[start:data.draw(st.integers(start + 1, len(text)))]
+    entries = [PLACES[place](value), entry(f"http://a/u/{value}/x", "POST", text, text)]
+    clean, _ = har.sanitize(log(*entries[::1 if named_first else -1]), redact=[re.escape(cut)])
+    left = readable(clean)
+    assert not any(value[i:i + 6] in left for i in range(len(value) - 5))
