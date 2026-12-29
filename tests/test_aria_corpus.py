@@ -127,6 +127,20 @@ async def test_an_element_is_not_followed_into_another_frame(page):
     await call("evaluate", await_promise=True, expression="new Promise(r => cross.onload = r).then(() => 1)")
     assert "re-snapshot" in (await call("aria_click", idx=own))["why"]
 
+    # Nor onto the same label of the next page.
+    idx = (await call("find_by_text", text="Before"))["idx"]
+    await page("nested")
+    assert "re-snapshot" in (await call("aria_click", idx=idx))["why"]
+
+
+async def test_a_sandboxed_copy_of_the_page_is_foreign(page):
+    call = await page("nested")
+    await call("evaluate", await_promise=True, expression="""new Promise(done => {
+        const f = document.createElement('iframe'); f.sandbox = 'allow-scripts allow-forms';
+        f.src = 'nested_child.html'; f.onload = () => done(1); cross.replaceWith(f); })""")
+    assert (await call("find_by_text", text="Cross input"))["frame"] == "an isolated document"
+    assert not (await call("fill_form", fields={"Cross input": "secret"}))["filled"]
+
 
 async def test_reused_row_is_followed_or_refused(page):
     call = await page("linear")

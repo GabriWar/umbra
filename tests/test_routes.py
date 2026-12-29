@@ -131,7 +131,14 @@ async def test_handler_has_no_network_and_the_page_cannot_see_it(tab, site):
         body: await fetch('http://127.0.0.1:%d/leak', {mode: 'no-cors'}).then(() => 'sent', () => 'blocked')})"""
               % site.server_port)
     assert await fetch(tab, "/api") == (200, "blocked")
-    assert site.seen == []
+    await tab("route_remove", all=True)
+    await tab("route_handler", url_pattern="/api", js="""r => {
+        location.href = 'http://127.0.0.1:%d/leak'; return {action: 'fulfill', body: 'ok'} }""" % site.server_port,
+              timeout_ms=300)
+    for _ in range(2):  # it only breaks itself: the request still goes through
+        assert (await fetch(tab, "/api"))[0] == 200
+        await asyncio.sleep(0.1)
+    assert "/leak" not in site.seen
     assert (await tab("evaluate", expression="typeof handlers"))["result"] == "undefined"
 
 

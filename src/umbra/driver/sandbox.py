@@ -2,7 +2,7 @@
 
 The handlers live in a hidden page of their own: the site can't see or tamper
 with them, they survive its navigations, and a site blocked on a synchronous
-request can still be answered. Its CSP blocks every network request, so what a
+request can still be answered. Nothing it requests is ever sent, so what a
 handler sees only leaves through its return value.
 """
 
@@ -17,7 +17,7 @@ from urllib.parse import quote
 import nodriver as uc
 
 _PAGE = "data:text/html," + quote(
-    """<meta http-equiv="Content-Security-Policy" content="default-src 'none'">"""
+    """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; webrtc 'block'">"""
     "<title>umbra route handler</title>")
 
 
@@ -38,8 +38,20 @@ class HandlerSandbox:
                 # as the socket that asked for it, so it goes away with the tab.
                 self._target = await self.tab.send(
                     uc.cdp.target.create_target(_PAGE, hidden=True), _attach=True)
-                self._page = uc.core.connection.Connection(
-                    target=self._target, parent=self.tab)
+                page = uc.core.connection.Connection(target=self._target, parent=self.tab)
+                # Handlers defined before it has loaded would vanish when it does.
+                for _ in range(200):
+                    ready, _ = await page.send(uc.cdp.runtime.evaluate(
+                        "location.protocol === 'data:' && document.readyState === 'complete'"))
+                    if ready.value:
+                        break
+                    await asyncio.sleep(0.02)
+                else:
+                    raise HandlerError("the handler page did not load")
+                # Pauses every request, and nobody resumes them. The CSP alone
+                # would still let the page navigate itself somewhere.
+                await page.send(uc.cdp.fetch.enable())
+                self._page = page
             return self._page
 
     async def close(self) -> None:

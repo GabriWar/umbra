@@ -154,7 +154,7 @@ class AxNode:
     properties: dict[str, Any]
     backend_node_id: int | None = None
     conn: Any = None  # CDP session of the element's frame
-    frame: str = ""  # frame id
+    document: str = ""  # which load of which frame it belongs to
     foreign: str | None = None  # origin of its frame, when not the page's own
     row: tuple[int, str] | None = None  # its list row's first text: backend id, text
 
@@ -223,7 +223,7 @@ class AriaDriver:
         backend_key: dict[tuple[int, int], str] = {}  # (session, backend id) → key
         roots: list[str] = []
         self._owner = {}
-        self._frame_of = {}  # key prefix → (frame id, origin)
+        self._frame_of = {}  # key prefix → (loader id: one per document, origin)
 
         async def read(conn: Any, frame_id: Any, prefix: str) -> str | None:
             nodes = await conn.send(self._cdp.accessibility.get_full_ax_tree(frame_id=frame_id))
@@ -235,19 +235,22 @@ class AriaDriver:
             return f"{prefix}/{nodes[0].node_id}" if nodes else None
 
         async def origin_of(conn: Any, frame: Any, owner: int, parent_origin: str) -> str:
-            if frame.security_origin != "://":
-                return frame.security_origin
-            # srcdoc, about:blank…: the embedder's origin, unless sandboxed.
+            # Chrome reports a sandboxed frame under its URL's origin, and srcdoc
+            # or about:blank under none, so ask what the embedder can reach.
             obj = await conn.send(self._cdp.dom.resolve_node(
                 backend_node_id=self._cdp.dom.BackendNodeId(owner)))
             shared = await self._call_on(
                 (conn, obj.object_id), "function() { return !!this.contentDocument; }")
-            return parent_origin if shared else "an isolated document"
+            return parent_origin if shared else foreign(frame)
+
+        def foreign(frame: Any) -> str:
+            known = frame.security_origin not in ("://", self._frame_of["0"][1])
+            return frame.security_origin if known else "an isolated document"
 
         async def walk(conn: Any, tree: Any, parent: str | None, origin: str) -> None:
             """One session: its root frame, then the frames living in it."""
             prefix = str(len(self._frame_of))
-            self._frame_of[prefix] = (str(tree.frame.id_), origin)
+            self._frame_of[prefix] = (str(tree.frame.loader_id), origin)
             root = await read(conn, tree.frame.id_, prefix)
             if root is None:
                 return
@@ -288,9 +291,7 @@ class AriaDriver:
                     await self._session_ready(child)
                     self._owner[id(child)] = (conn, int(owner))
                     tree = await child.send(self._cdp.page.get_frame_tree())
-                    origin = tree.frame.security_origin
-                    await walk(child, tree, key,
-                               origin if origin != "://" else "an isolated document")
+                    await walk(child, tree, key, foreign(tree.frame))
                     sessions.append(child)
         return raws, inside, roots
 
@@ -392,11 +393,11 @@ class AriaDriver:
             elif role == "Iframe" and not kids and backend and conn is self.tab:
                 unread.append(backend)
             if role in _INTERACTIVE_ROLES and not raw.ignored and not atomic:
-                frame, origin = self._frame_of[prefix]
+                document, origin = self._frame_of[prefix]
                 interactive.append(AxNode(
                     idx=len(interactive), node_id=key, role=role, name=name, value=value,
                     description=_val(raw.description), properties=props,
-                    backend_node_id=backend, conn=conn, frame=frame,
+                    backend_node_id=backend, conn=conn, document=document,
                     foreign=origin if origin != self._frame_of["0"][1] else None,
                     row=row_of(row) if row else None,
                 ))
@@ -495,8 +496,8 @@ class AriaDriver:
             return None
         label = f'{node.role} "{node.name}"'
         found = [n for n in await self._scan()
-                 if (n.frame, n.role, n.name, n.row and n.row[1])
-                 == (node.frame, node.role, node.name, node.row and node.row[1])]
+                 if (n.document, n.role, n.name, n.row and n.row[1])
+                 == (node.document, node.role, node.name, node.row and node.row[1])]
         if len(found) == 1 and (node.name or node.row):
             found[0].idx = idx
             self._index[idx] = found[0]

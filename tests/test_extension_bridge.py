@@ -108,6 +108,12 @@ async def test_spawned_tab_runs_the_tools(chrome, site, tmp_path):
                         expression="fetch('/api').then(r => r.text()).then(x => x.length)")
     assert "1500000" in str(size)
 
+    await chrome("route_handler", tab_id=t, url_pattern="/dyn", js="r => ({action: 'fulfill', body: r.method})")
+    assert "GET" in str(await chrome("evaluate", tab_id=t, await_promise=True,
+                                     expression="fetch('/dyn').then(r => r.text())"))
+    await chrome("route_remove", tab_id=t, all=True)
+    assert not [x for x in (await chrome("user_tabs"))["tabs"] if x["url"].startswith("data:")]
+
     (tmp_path / "up.txt").write_text("x")
     assert (await chrome("upload_file", tab_id=t, selector="#f",
                          paths=[str(tmp_path / "up.txt")]))["ok"]
