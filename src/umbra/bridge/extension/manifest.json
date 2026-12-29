@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "umbra bridge",
+  "version": "0.1.0",
+  "description": "Lets your local umbra server drive this Chrome.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzz4S/wyEFEwIl8p0EW4wY7J1DHnXlxqUcGEYHTa2F7CYCB1zYwVlxPb4Mj+nmgSZUOM6Q4l378Fs+E2OkUVQEodoYJzPoBwuJPiX0TvYELnUokUkXQvrMBz/jmfD7poDM9v/ZONCb/MVVIqdJCNkYK+DU8D3Mer68P6uCq6CVKERzuS7UT6tXGq5gljyx49z0FIJaY1SMd1uK5uAuLtEVXQqJxiQd2rgiiCpgYDDWr4R6c7G1J04C+JEZ0fHWsWJXvaOeXrWcyGJqyV6eOzSgc2a+Eg5szLG8STt9ja9U2GbiQ+JUfqsFf3mHHLfLjlltmC0ZBioPQDAVmIbruVK3wIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "nativeMessaging",
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "downloads",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "umbra bridge"
+  }
+}

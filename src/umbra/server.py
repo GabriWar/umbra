@@ -454,13 +454,47 @@ async def _get_or_create_browser(browser_id: str | None,
             await existing.stop()
         del _state["browsers"][browser_id]
     if browser_id not in _state["browsers"]:
-        b = StealthBrowser(opts or StealthOptions(headless=True, low_memory=True))
+        if opts is not None and opts.chromium == "extension":
+            from umbra.bridge.browser import ExtensionBrowser
+            b: StealthBrowser = ExtensionBrowser(opts)
+        else:
+            b = StealthBrowser(opts or StealthOptions(headless=True, low_memory=True))
         # Tag the browser w/ its registry id so the proxy pool's
         # acquire/release uses the same key the user sees.
         b._pool_browser_id = browser_id
         await b.start()
         _state["browsers"][browser_id] = b
     return browser_id, _state["browsers"][browser_id]
+
+
+async def _extension_browser(browser_id: str | None,
+                             timezone: str | None = None) -> tuple[str, StealthBrowser]:
+    """The browser_id that drives the user's own Chrome, connecting if needed.
+
+    One id at a time: every tab there shares one profile, and the vault's
+    checks assume two browser_ids can't touch each other's pages."""
+    live = next((bid for bid, b in _state["browsers"].items()
+                 if b.options.chromium == "extension" and b.is_alive()), None)
+    bid = browser_id or live or "default"
+    if live is not None and bid != live:
+        raise ToolError(f"the user's Chrome is already open as browser_id {live!r}; use that id")
+    current = _state["browsers"].get(bid)
+    if current is not None and current.is_alive() and current.options.chromium != "extension":
+        raise ToolError(f"browser_id {bid!r} is a Chrome umbra launched; pick another id")
+    return await _get_or_create_browser(
+        bid, StealthOptions(chromium="extension", timezone=timezone, tab_group=bid))
+
+
+def _register_tab(bid: str, tab: Any) -> str:
+    n = _state["next_tab_n"]
+    _state["next_tab_n"] = n + 1
+    tab_id = f"t{n}"
+    now = time.time()
+    _state["tabs"][tab_id] = {
+        "browser_id": bid, "tab": tab, "driver": AriaDriver(tab),
+        "created_at": now, "last_used_at": now,
+    }
+    return tab_id
 
 
 def _touch(tab_id: str) -> None:
@@ -580,6 +614,9 @@ async def spawn(
     (C++ fingerprint patches — beats JS shims). 'stock'=system chromium.
     Pass an absolute path to use a custom binary. Env: UMBRA_NO_CLOAK=1 forces
     stock; UMBRA_CLOAK_BINARY=<path> uses that as cloak. See cloak_status.
+    'extension'=the user's OWN running Chrome, logins included (needs the umbra
+    extension; only url/browser_id/timezone apply). Opens a background tab; for
+    one they already have open use `user_tabs` + `attach_tab`.
 
     `extra_args`: extra Chrome flags, applied last so they override umbra's,
     stealth ones included. e.g. ['--enable-unsafe-webgpu', '--window-size=800,600'].
@@ -587,6 +624,19 @@ async def spawn(
     replaced; naming a feature in the opposite list flips it. '!--switch'
     removes a flag entirely (e.g. '!--disable-blink-features').
     Only applies when the browser is launched; verify with `browser_flags`."""
+    if chromium == "extension":
+        # Refused rather than ignored: a dropped proxy would leak the user's IP.
+        unusable = [name for name, value in {
+            "proxy": proxy, "use_proxy_pool": use_proxy_pool, "user_agent": user_agent,
+            "user_data_dir": user_data_dir, "profile_directory": profile_directory,
+            "extensions": extensions, "extra_args": extra_args,
+            "stealth_mode": stealth_mode != "minimal"}.items() if value]
+        if unusable:
+            raise ToolError(f"chromium='extension' drives a Chrome that is already running; "
+                            f"it can't apply {', '.join(unusable)}")
+        bid, browser = await _extension_browser(browser_id, timezone)
+        tab_id = _register_tab(bid, await browser.new_tab(url))
+        return _compact({"tab_id": tab_id, "browser_id": bid, "url": url})
     pool = _state.get("proxy_pool") if use_proxy_pool else None
     if use_proxy_pool and pool is None:
         return _compact({"error": "proxy pool empty — call proxy_pool_load first"})
@@ -606,14 +656,7 @@ async def spawn(
     from umbra import updates as _updates
     _updates.kick_background_check()
     tab = await browser.new_tab(url)
-    n = _state["next_tab_n"]
-    _state["next_tab_n"] = n + 1
-    tab_id = f"t{n}"
-    _now = time.time()
-    _state["tabs"][tab_id] = {
-        "browser_id": bid, "tab": tab, "driver": AriaDriver(tab),
-        "created_at": _now, "last_used_at": _now,
-    }
+    tab_id = _register_tab(bid, tab)
     out: dict[str, Any] = {"tab_id": tab_id, "browser_id": bid, "url": url}
     if browser._pool_entry is not None:
         e = browser._pool_entry
@@ -628,6 +671,33 @@ async def spawn(
     if hint:
         out["umbra_update"] = hint
     return _compact(out)
+
+
+@mcp.tool()
+async def user_tabs() -> dict[str, Any]:
+    """List the tabs open in the user's OWN Chrome (needs the umbra extension).
+    Pass a target_id to `attach_tab` to drive one.
+
+    Ex: user_tabs() → {"tabs":[{"target_id":"112","title":"Inbox","url":"...","driven":false}]}"""
+    _, browser = await _extension_browser(None)
+    return _compact({"tabs": [
+        {"target_id": t["targetId"], "title": t["title"], "url": t["url"], "driven": t["attached"]}
+        for t in await browser.user_tabs()], "_untrusted": True})
+
+
+@mcp.tool()
+async def attach_tab(target_id: str) -> dict[str, Any]:
+    """Drive a tab the user already has open, as is (no reload). Every tab tool
+    then works on the returned tab_id. `close` gives the tab back, still open.
+    Console/network logs start from this moment.
+
+    Ex: attach_tab('112') → {"tab_id":"t3","browser_id":"default"}"""
+    bid, browser = await _extension_browser(None)
+    # Agent code from an earlier attach may still live in it: fill_secret must
+    # see it as stale until it is reloaded.
+    vault_guard.dirty_epoch[bid] = time.time() * 1000
+    return _compact({"tab_id": _register_tab(bid, await browser.adopt(target_id)),
+                     "browser_id": bid})
 
 
 # ═════════════════════════════════════════════════════════════════════════

@@ -560,6 +560,37 @@ umbra's numbers are *after* the form-filling work in `bd4f561`. Before it, the s
 
 ---
 
+## 🧩 drive your own Chrome (extension)
+
+Same tools, but on the Chrome you already have open, with your logins. The
+extension relays CDP through `chrome.debugger`; umbra's server still does the work.
+
+```bash
+python -m umbra extension install     # Linux / macOS
+```
+
+Then in `chrome://extensions`: Developer mode → **Load unpacked** → the folder it prints.
+
+```python
+spawn("https://github.com", chromium="extension")   # new background tab, grouped under browser_id
+user_tabs()                                         # what you have open
+attach_tab("1125417699")                            # drive one of them, no reload
+```
+
+- Tabs umbra opened close with the session. Tabs you opened are handed back, never closed.
+- Chrome shows a "started debugging this browser" bar; **Cancel** takes every tab back.
+- `upload_file` needs "Allow access to file URLs" in the extension's details.
+- `clear_cookies` only clears the current site, not your whole profile.
+- `setup_downloads` moves the file after Chrome saves it, so turn off "Ask where to save each file".
+- Not available, because Chrome is already running: proxy, custom user agent, launch flags,
+  headless, `stealth_mode="full"`. `spawn` refuses these instead of ignoring them.
+- `chrome://` pages and the Web Store can't be driven: Chrome blocks extensions there.
+
+An agent using this acts as you on every site you're signed in to. For untrusted
+pages, use a normal `spawn`.
+
+---
+
 ## 🥷 CloakBrowser (default chromium)
 
 `spawn` defaults to `chromium="cloak"` — when the
