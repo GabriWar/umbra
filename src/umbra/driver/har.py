@@ -8,6 +8,7 @@ import copy
 import html
 import json
 import re
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -181,6 +182,7 @@ def find(entries: list[Entry], method: str, url: str, body: str | None,
 # ────────────────────────────── sanitize ──────────────────────────────
 
 MARK = "REDACTED"
+_JSON = "(json)"  # counted along with the secrets by name
 
 _DROP_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "set-cookie2"}
 # Anywhere in a name …
@@ -199,10 +201,11 @@ _PATTERNS = [re.compile(p) for p in (
     r"\b(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_]?[\w-]{16,}",        # API keys by prefix
     r"\bgh[pousr]_\w{20,}|\bgithub_pat_\w{20,}|\bglpat-[\w-]{16,}|\bxox[a-z]-[\w-]{10,}",
     r"\bAKIA[A-Z0-9]{16}\b|\bAIza[\w-]{30,}",
-    r"\+\d{1,3}[ .-]?\(?\d{1,4}\)?(?:[ .-]?\d{2,4}){2,4}\b",             # +55 11 91234-5678
+    r"(?<=://)[^/\s:@\"'<>]{0,64}:[^/\s@\"'<>]{1,256}(?=@)",               # user:password@
+    r"(?:\+|%2[Bb])\d{1,3}(?:[ +.-]|%20)?\(?\d{1,4}\)?(?:(?:[ +.-]|%20)?\d{2,4}){2,4}\b",             # +55 11 91234-5678
 )]
-_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}(?:@|%40)[\w-]{1,63}(?:\.[\w-]{1,63})+")
-_CARD = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
+_EMAIL = re.compile(r"(?<![\w.+-])(?:[\w.+-]|%2[Bb]){1,64}(?:@|%40|\\{1,16}u0040|&#0{0,5}64;)[\w-]{1,63}(?:\.[\w-]{1,63})+")
+_CARD = re.compile(r"(?<!\w)\d(?:(?:[ +-]|%20)?\d){12,18}\b")
 
 
 def _is_secret_name(name: str) -> bool:
@@ -226,7 +229,13 @@ def _scrub_text(text: str) -> str:
     text = _EMAIL.sub("redacted@example.com", text)
     for pattern in _PATTERNS:
         text = pattern.sub(MARK, text)
-    return _CARD.sub(lambda m: MARK if _luhn(re.sub(r"\D", "", m[0])) else m[0], text)
+    return _CARD.sub(lambda m: MARK if _luhn(re.sub(r"%20|\D", "", m[0])) else m[0], text)
+
+
+def _shapes(text: str) -> list[tuple[int, int]]:
+    """Where _scrub_text finds something."""
+    return ([m.span() for p in (_EMAIL, *_PATTERNS) for m in p.finditer(text)]
+            + [m.span() for m in _CARD.finditer(text) if _luhn(re.sub(r"%20|\D", "", m[0]))])
 
 
 def _is_json(text: str) -> bool:
@@ -261,9 +270,21 @@ class _Scrubber:
 
     def text(self, text: str) -> str:
         """A decoded value, with no structure left that a match could break."""
-        for pattern in self._extra:
-            text = pattern.sub(MARK, text)
-        return _scrub_text(text)
+        out, end = [], 0
+        for start, stop in self._cuts(text):
+            out += [text[end:start], MARK]
+            end = stop
+        return _scrub_text("".join([*out, text[end:]]))
+
+    def _cuts(self, text: str) -> list[tuple[int, int]]:
+        """Where `redact` matches. A match inside an email or a token takes all
+        of it along: what is left would no longer look like one."""
+        cuts = [m.span() for p in self._extra for m in p.finditer(text) if m[0]]
+        if not cuts:
+            return []
+        merged = _merge([*cuts, *_shapes(text)])
+        starts = [start for start, _ in merged]
+        return [merged[i] for i in sorted({bisect_right(starts, start) - 1 for start, _ in cuts})]
 
     def _secret(self, name: str, value: str) -> str:
         self.names[name] += 1
@@ -274,16 +295,18 @@ class _Scrubber:
         """clean(text) without anything `redact` matches in it as recorded.
 
         The matches are cut out first: cleaning may write the text differently.
-        A cut can also take the name off a secret, which then looks harmless.
-        When fewer are found than before, nothing of the text is kept."""
+        A cut can also take the name off a secret, or break the JSON that says
+        where it ends. When less is found than before, nothing of it is kept."""
         if not self._extra:
             return clean(text)
         self.names.clear()
+        extra, self._extra = self._extra, ()  # what is there without any cut
         clean(text)
+        self._extra = extra
         before = self.names.copy()
         self.names.clear()
         out = clean(self._cut(text))
-        if before - self.names:
+        if before.keys() - {_JSON} and before - self.names:
             self.withheld += 1
             return MARK
         return out
@@ -292,7 +315,7 @@ class _Scrubber:
         """All patterns look at the original, so none hides a match from another."""
         is_json = text.lstrip()[:1] in ("{", "[") and _is_json(text)
         out, end = [], 0
-        for start, stop in _merge(m.span() for p in self._extra for m in p.finditer(text)):
+        for start, stop in self._cuts(text):
             cut, mark = text[start:stop], MARK
             if is_json and cut[0] == '"':  # took quotes along: put some back
                 if re.search(r'"\s{0,9}:', cut):
@@ -324,8 +347,8 @@ class _Scrubber:
         except ValueError:
             return self.text(url)
         fragment = self.pairs(parts.fragment) if "=" in parts.fragment else parts.fragment
-        if parts.password:
-            self.seen.add(unquote(parts.password))
+        if "@" in parts.netloc:
+            self._secret("userinfo", parts.password or parts.username or "")
         return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], self.text(parts.path),
                            self.pairs(parts.query), fragment))
 
@@ -357,6 +380,7 @@ class _Scrubber:
             if text.lstrip()[:1] in ("{", "["):
                 with contextlib.suppress(ValueError, RecursionError):
                     doc = json.loads(text)
+                    self.names[_JSON] += 1
                     clean = self.tree(doc)
                     if clean == doc:
                         return text

@@ -321,3 +321,47 @@ def test_what_redact_matched_is_never_left_readable(name, ascii_only, spaced, de
         recorded = dump(recorded)[1:-1]
     clean, _ = har.sanitize(log(entry("http://a/1", body=body)), redact=[re.escape(recorded)])
     assert "Qx7" not in json.dumps(clean)
+
+
+def test_a_cut_that_breaks_the_json_around_a_secret_withholds_it():
+    body = json.dumps({"password": json.dumps({"firm": "Silva", "k": "TAIL-7"}), "n": 1})
+    clean, report = har.sanitize(log(entry("http://a/1", body=body)), redact=[r'Silva[^"]*'])
+    assert "TAIL-7" not in json.dumps(clean) and report["withheld"] == 1
+
+
+@pytest.mark.parametrize(("url", "redact"), [
+    ("http://bob:pw-77@shop.example/x", "@shop"), ("http://bob:pw-77@shop.example/x", "http://bob"),
+    ("http://tok-77@shop.example/x", "@")])
+def test_a_cut_next_to_url_credentials(url, redact):
+    clean, _ = har.sanitize(log(entry(url, body=f"<a>{url}</a>")), redact=[redact])
+    assert "-77" not in json.dumps(clean)
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda v: f"<p>{v}</p>", lambda v: json.dumps({"pin": 1, "x": f"hi {v}"}), lambda v: "a=1&x=" + quote(v),
+    lambda v: json.dumps({"x": v}).replace("@", "\\u0040"), lambda v: v.replace("@", "&#64;")])
+@pytest.mark.parametrize(("value", "redact"), [
+    ("ana.souza@mail.example", r"mail\.example"), ("ana.souza@mail.example", "ana"), ("ana.souza+x@mail.example", "mail"),
+    ("ghp_" + "a1" * 18, "ghp_"), ("AKIA" + "Q" * 16, "AKIA"), ("4111 1111 1111 1111", "4111"), ("+55 11 91234-1111", "91234")])
+def test_a_cut_inside_personal_data_takes_all_of_it(value, redact, wrap):
+    e = entry("http://a/1", "POST", wrap(value), wrap(value), req_headers=[("X-A", value)])
+    clean, _ = har.sanitize(log(e), redact=[redact])
+    text = json.dumps(clean)
+    for rest in ("souza", "a1a1", "QQQ", "1111"):
+        assert rest not in text
+
+
+@given(place=st.sampled_from(sorted(PLACES)), value=secret, data=st.data())
+def test_no_cut_ever_leaves_part_of_a_secret(place, value, data):
+    e = PLACES[place](value)
+    recorded = json.dumps(e, ensure_ascii=False)
+    texts = [e["request"]["url"], (e["request"]["postData"] or {}).get("text") or "",
+             har._body_text(e["response"]["content"]) or "",
+             *(h["value"] for h in e["request"]["headers"] + e["response"]["headers"])]
+    text = data.draw(st.sampled_from([t for t in texts if t]))
+    start = data.draw(st.integers(0, len(text) - 1))
+    cut = text[start:data.draw(st.integers(start + 1, len(text)))]
+    clean, _ = har.sanitize(log(e), redact=[re.escape(cut)])
+    left = "".join([json.dumps(clean), *(har._body_text(x["response"]["content"]) for x in clean["log"]["entries"])])
+    # Four characters in a row could be chance in "REDACTED" or the markup; six can't.
+    assert recorded and not any(value[i:i + 6] in left for i in range(len(value) - 5))
