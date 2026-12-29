@@ -8,6 +8,7 @@ import copy
 import html
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
@@ -230,9 +231,16 @@ class _Scrubber:
     """`seen` collects what stood under a secret name, so that the same value
     can be removed wherever else it turns up."""
 
-    def __init__(self) -> None:
+    def __init__(self, extra: Iterable[re.Pattern[str]] = ()) -> None:
         self.seen: set[str] = set()
+        self._extra = tuple(extra)
         self._depth = 0
+
+    def text(self, text: str) -> str:
+        """A decoded value, with no structure left that a match could break."""
+        for pattern in self._extra:
+            text = pattern.sub(MARK, text)
+        return _scrub_text(text)
 
     def value(self, name: str, value: str) -> str:
         if not _is_secret_name(name) or not value:
@@ -250,11 +258,11 @@ class _Scrubber:
         try:
             parts = urlsplit(url)
         except ValueError:
-            return _scrub_text(url)
+            return self.text(url)
         fragment = self.pairs(parts.fragment) if "=" in parts.fragment else parts.fragment
         if parts.password:
             self.seen.add(unquote(parts.password))
-        return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], _scrub_text(parts.path),
+        return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], self.text(parts.path),
                            self.pairs(parts.query), fragment))
 
     def tree(self, node: Any, secret: bool = False) -> Any:
@@ -262,7 +270,7 @@ class _Scrubber:
             # {"name": "password", "value": "…"}
             named = any(isinstance(node.get(k), str) and _is_secret_name(node[k])
                         for k in ("name", "key", "id", "field"))
-            return {_scrub_text(k): self.tree(v, secret or _is_secret_name(k)
+            return {self.text(k): self.tree(v, secret or _is_secret_name(k)
                                               or (named and k in ("value", "values", "content")))
                     for k, v in node.items()}
         if isinstance(node, list):
@@ -280,7 +288,7 @@ class _Scrubber:
     def body(self, text: str) -> str:
         """Any text, however nested: JSON in a form field in a JSON string …"""
         if self._depth > 8:
-            return _scrub_text(text)
+            return self.text(text)
         self._depth += 1
         try:
             if text.lstrip()[:1] in ("{", "["):
@@ -317,7 +325,7 @@ class _Scrubber:
         if re.search("[=:>]", text):
             for pattern in _NAMED:
                 text = pattern.sub(named, text)
-        return _scrub_text(text)
+        return self.text(text)
 
 
 # Every repeat is bounded: bodies can hold megabytes without a single space.
@@ -349,18 +357,22 @@ def scrub_body(text: str) -> str:
 def _any_encoding(secret: str) -> re.Pattern[str]:
     """Matches it raw or with any of its characters in JSON, URL or HTML escapes."""
     out = []
-    for char in secret:
+    for char in re.findall(r"\\+|[^\\]", secret):
+        if char[0] == "\\":
+            # One group per run: neighbouring repeats would backtrack forever.
+            out.append(r"(?i:\\|u005c|%5c|&#0{0,5}92;|&#x0{0,5}5c;){1,64}")
+            continue
         if char.isascii() and (char.isalnum() or char in "-_"):
             out.append(char)
             continue
         units = char.encode("utf-16-be").hex()
         forms = [re.escape(char), re.escape(quote(char, safe="")), f"%{ord(char):02x}", re.escape(html.escape(char)),
-                 f"&#0*{ord(char)};", f"&#x0*{ord(char):x};",
-                 "".join(rf"\\+u{units[i:i + 4]}" for i in range(0, len(units), 4))]
-        if char in "\"'/\\":
-            forms.append(r"\\+" + re.escape(char))
+                 f"&#0{{0,5}}{ord(char)};", f"&#x0{{0,5}}{ord(char):x};",
+                 "".join(rf"\\{{1,16}}u{units[i:i + 4]}" for i in range(0, len(units), 4))]
+        if char in "\"'/":
+            forms.append(r"\\{1,16}" + re.escape(char))
         elif char in "\n\r\t":
-            forms.append(r"\\+" + {"\n": "n", "\r": "r", "\t": "t"}[char])
+            forms.append(r"\\{1,16}" + {"\n": "n", "\r": "r", "\t": "t"}[char])
         elif char == " ":
             forms.append(r"\+")
         # Longest first: "&" must not win over "&amp;".
@@ -375,14 +387,9 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
     query, JSON, forms, inline scripts) and every other copy of them, tokens and
     API keys by shape, emails, card numbers, +country phone numbers, `redact`."""
     out = copy.deepcopy(har)
-    scrub = _Scrubber()
     extra = [re.compile(p) for p in redact or []]
+    scrub = _Scrubber(extra)
     binary = 0
-
-    def body(text: str) -> str:
-        for pattern in extra:  # here as well: cleaning may escape what it matches
-            text = pattern.sub(MARK, text)
-        return scrub.body(text)
 
     def headers(items: list[dict[str, str]]) -> list[dict[str, str]]:
         kept = []
@@ -413,7 +420,7 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
             resp["redirectURL"] = scrub.url(resp["redirectURL"])
         post = req.get("postData") or {}
         if post.get("text"):
-            post["text"] = body(post["text"])
+            post["text"] = scrub.body(post["text"])
             req["bodySize"] = len(post["text"].encode())
         for p in post.get("params") or []:
             p["value"] = scrub.value(p["name"], p.get("value") or "")
@@ -422,7 +429,7 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
             text = _body_text(content)
             if text is None:
                 binary += 1
-            elif (clean := body(text)) != text or content.get("encoding"):
+            elif (clean := scrub.body(text)) != text or content.get("encoding"):
                 _put_text(content, clean)  # as plain text, so that the sweep below sees it too
 
     # Longest first, or a short secret inside a long one would split it.

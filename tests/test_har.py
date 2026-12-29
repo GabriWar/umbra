@@ -210,3 +210,24 @@ def test_a_secret_with_odd_characters_leaves_no_copy(value):
 def test_redact_sees_the_body_as_recorded():
     clean, _ = har.sanitize(log(entry("http://a/1", body='{"token":"SECRET","firm":"Silva & Co"}')), redact=["Silva & Co"])
     assert "Silva" not in json.dumps(clean)
+
+
+def test_redact_reaches_every_value_and_cannot_break_the_json():
+    # This pattern eats a quote: on the raw body it would leave invalid JSON.
+    e = entry("http://a/1?who=Silva+%26+Co", "POST", '{"n":1,"cpfx":"Silva & Co","pin":12345678}',
+              req_headers=[("X-Firm", "Silva & Co")], body='{"back":"12345678"}')
+    e["request"]["queryString"] = [{"name": "who", "value": "Silva & Co"}]
+    clean, _ = har.sanitize(log(e), redact=['"?Silva & Co"?'])
+    text = json.dumps(clean)
+    assert "Silva" not in text and "12345678" not in text
+    assert json.loads(clean["log"]["entries"][0]["request"]["postData"]["text"])["n"] == 1
+
+
+@pytest.mark.parametrize("value", ["\\" * 30 + "x", '\\"' * 15, "\\ " * 15, "\\/&" * 10, "&" * 30])
+def test_a_secret_full_of_backslashes_is_searched_quickly(value):
+    pattern = har._any_encoding(value)
+    start = time.perf_counter()
+    for body in ("\\" * 50_000, value * 2000 + "?", (value[:-1] + "!") * 2000, "&amp;" * 20_000):
+        pattern.sub("", body)
+    assert time.perf_counter() - start < 5
+    assert pattern.sub("", json.dumps(json.dumps(value))).strip('\\"') == ""
