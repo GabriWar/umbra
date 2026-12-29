@@ -19,6 +19,7 @@ from fastmcp.tools.base import ToolResult
 from mcp.types import TextContent
 
 from umbra import server
+from umbra.browser import StealthOptions
 from umbra.vault import guard, store, unlock
 
 needs_unix_sockets = pytest.mark.skipif(sys.platform == "win32", reason="needs unix sockets")
@@ -276,6 +277,8 @@ def fake_tabs(monkeypatch):
             "t1": {"browser_id": "b1", "tab": object()},
             "t9": {"browser_id": "b2", "tab": object()}}
     monkeypatch.setitem(server._state, "tabs", tabs)
+    browser = SimpleNamespace(options=StealthOptions())
+    monkeypatch.setitem(server._state, "browsers", {"b1": browser, "b2": browser})
     return tabs
 
 

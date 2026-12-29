@@ -442,6 +442,10 @@ def _maybe_dedup(tab_id: Any, tool: str, args: dict[str, Any],
 # Helpers
 # ─────────────────────────────────────────────────────────────────────────
 
+# browser_id → exit node; outlives a Chrome that crashed or was collected.
+_exit_nodes: dict[str, str] = {}
+
+
 async def _get_or_create_browser(browser_id: str | None,
                                    opts: StealthOptions | None = None) -> tuple[str, StealthBrowser]:
     """Resolve browser_id (auto-creates 'default' or named browser if missing)."""
@@ -454,21 +458,23 @@ async def _get_or_create_browser(browser_id: str | None,
         with contextlib.suppress(Exception):
             await existing.stop()
         del _state["browsers"][browser_id]
-        # Relaunched under the same id, it must not come back on the real IP.
-        opts = opts or StealthOptions(headless=True, low_memory=True)
-        if existing.options.exit_node and not opts.proxy and opts.proxy_pool is None:
-            opts.exit_node = opts.exit_node or existing.options.exit_node
     if browser_id not in _state["browsers"]:
-        if opts is not None and opts.chromium == "extension":
+        opts = opts or StealthOptions(headless=True, low_memory=True)
+        # Until close_browser, this id never comes back on the real IP.
+        if not opts.proxy and opts.proxy_pool is None and opts.chromium != "extension":
+            opts.exit_node = opts.exit_node or _exit_nodes.get(browser_id)
+        if opts.chromium == "extension":
             from umbra.bridge.browser import ExtensionBrowser
             b: StealthBrowser = ExtensionBrowser(opts)
         else:
-            b = StealthBrowser(opts or StealthOptions(headless=True, low_memory=True))
+            b = StealthBrowser(opts)
         # Tag the browser w/ its registry id so the proxy pool's
         # acquire/release uses the same key the user sees.
         b._pool_browser_id = browser_id
         await b.start()
         _state["browsers"][browser_id] = b
+        if opts.exit_node:
+            _exit_nodes[browser_id] = opts.exit_node
     return browser_id, _state["browsers"][browser_id]
 
 
@@ -988,6 +994,7 @@ async def kill_all() -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
     _state["browsers"] = {}
+    _exit_nodes.clear()
     _state["tabs"] = {}
     _state["hooks"] = {}
     _state["routes"] = {}
@@ -1000,7 +1007,10 @@ async def close_browser(browser_id: str) -> dict[str, Any]:
 
     Ex: close_browser('alice') → {"closed_browser":"alice","closed_tabs":["t3","t4"]}"""
     browser = _state["browsers"].pop(browser_id, None)
+    had_exit_node = _exit_nodes.pop(browser_id, None)
     if not browser:
+        if had_exit_node:
+            return _compact({"closed_browser": browser_id, "closed_tabs": []})
         return _compact({"error": f"no browser {browser_id!r}"})
     # Drop all tabs that belonged to this browser
     closed_tabs = []
@@ -1070,7 +1080,10 @@ async def list_tabs(prune_dead: bool = True) -> dict[str, Any]:
             if not any(e["browser_id"] == bid for e in _state["tabs"].values())
         ]
         for bid in orphan_browsers:
-            _state["browsers"].pop(bid, None)
+            gone = _state["browsers"].pop(bid, None)
+            if gone is not None:  # Chrome is dead, its profile and tailscaled aren't
+                with contextlib.suppress(Exception):
+                    await gone.stop()
         pruned = {"pruned_tabs": dead_tabs, "pruned_browsers": orphan_browsers,
                   "hint": "browser died — call spawn() to start a new one"}
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import html
 import json
 import re
 from dataclasses import dataclass, field
@@ -279,7 +280,7 @@ class _Scrubber:
     def body(self, text: str) -> str:
         """Any text, however nested: JSON in a form field in a JSON string …"""
         if self._depth > 8:
-            return self._names(text)
+            return _scrub_text(text)
         self._depth += 1
         try:
             if text.lstrip()[:1] in ("{", "["):
@@ -296,8 +297,14 @@ class _Scrubber:
     def _names(self, text: str) -> str:
         """Secrets inside scripts, markup, links and multipart forms."""
         def named(m: re.Match[str]) -> str:
-            if not _is_secret_name(m["name"]) or m["value"] in ("", MARK):
+            if m["value"] in ("", MARK):
                 return m[0]
+            if not _is_secret_name(m["name"]):  # data-user="{&quot;token&quot;: …"
+                plain = html.unescape(m["value"])
+                clean = self.body(plain)
+                if clean == plain:
+                    return m[0]
+                return m["head"] + (html.escape(clean) if plain != m["value"] else clean) + m["tail"]
             self.seen.update((m["value"], unquote(m["value"])))
             return m["head"] + MARK + m["tail"]
 

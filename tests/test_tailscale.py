@@ -178,5 +178,9 @@ async def test_never_mixed_with_another_address(tailnet, monkeypatch):
     monkeypatch.setitem(srv._state, "browsers", {})
     _, first = await srv._get_or_create_browser("a", StealthOptions(exit_node="lisbon"))
     first.alive = False
+    _, second = await srv._get_or_create_browser("a")
+    srv._state["browsers"].pop("a")  # dropped by the idle collector
     await srv._get_or_create_browser("a")
-    assert started == ["lisbon", "lisbon"]
+    await srv.close_browser("a")
+    await srv._get_or_create_browser("a")
+    assert started == ["lisbon", "lisbon", "lisbon", None]

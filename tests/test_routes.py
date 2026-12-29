@@ -141,6 +141,13 @@ async def test_handler_has_no_network_and_the_page_cannot_see_it(tab, site):
               % site.server_port)
     assert await fetch(tab, "/api") == (200, "blocked")
     await tab("route_remove", all=True)
+    await tab("route_handler", url_pattern="/api", js="""async () => {
+        const url = '127.0.0.1:%d/leak'; new WebSocket('ws://' + url); open('http://' + url);
+        new Image().src = 'http://' + url; navigator.sendBeacon('http://' + url, 'x');
+        await new Promise(r => setTimeout(r, 300)); return {action: 'fulfill', body: 'tried'} }""" % site.server_port)
+    assert await fetch(tab, "/api") == (200, "tried")
+    assert site.seen == []
+    await tab("route_remove", all=True)
     await tab("route_handler", url_pattern="/api", js="""r => {
         location.href = 'http://127.0.0.1:%d/leak'; return {action: 'fulfill', body: 'ok'} }""" % site.server_port,
               timeout_ms=300)

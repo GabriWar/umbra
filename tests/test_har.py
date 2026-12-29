@@ -107,6 +107,8 @@ PLACES = {
     "json in form": lambda s: entry("http://a/1", "POST", "v=1&data=" + quote(json.dumps({"password": s}))),
     "url in query": lambda s: entry("http://a/1?next=" + quote(f"https://b/?token={s}", safe="")),
     "escaped json in script": lambda s: entry("http://a/1", body=f'<script>x("{{\\"apiKey\\":\\"{s}\\"}}")</script>'),
+    "html attribute": lambda s: entry("http://a/1", body=f'<div data-user="{{&quot;token&quot;:&quot;{s}&quot;}}">x</div>'),
+    "event handler": lambda s: entry("http://a/1", body=f"""<a onclick="login({{token: '{s}'}})">x</a>"""),
     "xml": lambda s: entry("http://a/1", "POST", f"<Envelope><wsse:Password>{s}</wsse:Password></Envelope>"),
     "base64 body": lambda s: entry("http://a/1", body=base64.b64encode(json.dumps({"token": s}).encode()).decode(), encoding="base64"),
 }

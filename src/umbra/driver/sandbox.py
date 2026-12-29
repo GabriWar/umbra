@@ -12,11 +12,11 @@ import asyncio
 import contextlib
 import json
 from typing import Any
-from urllib.parse import quote
 
 import nodriver as uc
 
-_PAGE = "data:text/html," + quote(
+# Written into about:blank: an extension can't open a data: URL.
+_PAGE = (
     """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; webrtc 'block'">"""
     "<title>umbra route handler</title>")
 
@@ -37,20 +37,14 @@ class HandlerSandbox:
                 # _attach=True: a browser-level call. A hidden page lives as long
                 # as the socket that asked for it, so it goes away with the tab.
                 self._target = await self.tab.send(
-                    uc.cdp.target.create_target(_PAGE, hidden=True), _attach=True)
+                    uc.cdp.target.create_target("about:blank", hidden=True), _attach=True)
                 page = uc.core.connection.Connection(target=self._target, parent=self.tab)
-                # Handlers defined before it has loaded would vanish when it does.
-                for _ in range(200):
-                    ready, _ = await page.send(uc.cdp.runtime.evaluate(
-                        "location.protocol === 'data:' && document.readyState === 'complete'"))
-                    if ready.value:
-                        break
-                    await asyncio.sleep(0.02)
-                else:
-                    raise HandlerError("the handler page did not load")
-                # Pauses every request, and nobody resumes them. The CSP alone
-                # would still let the page navigate itself somewhere.
+                # Pauses every request, and nobody resumes them; the CSP covers
+                # what is not a request, like WebSockets.
                 await page.send(uc.cdp.fetch.enable())
+                tree = await page.send(uc.cdp.page.get_frame_tree())
+                await page.send(uc.cdp.page.set_document_content(tree.frame.id_, _PAGE))
+                await page.send(uc.cdp.runtime.evaluate("globalThis.handlers = {}"))
                 self._page = page
             return self._page
 
@@ -79,7 +73,10 @@ class HandlerSandbox:
     async def define(self, handler_id: str, source: str) -> None:
         """Compile `source`. Raises HandlerError when it is not a function."""
         kind = await self._eval(
-            f"(() => {{ const fn = ({source}\n); (globalThis.handlers ??= {{}})[{json.dumps(handler_id)}]"
+            # Gone when a handler navigated: the new document has no CSP.
+            "(() => { if (!globalThis.handlers) throw Error('an earlier handler navigated its page away; "
+            "remove all handlers and add them again');"
+            f" const fn = ({source}\n); handlers[{json.dumps(handler_id)}]"
             " = {fn, state: {}}; return typeof fn; })()", 5000)
         if kind != "function":
             raise HandlerError(f"js must be a function, got {kind}")
