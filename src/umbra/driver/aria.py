@@ -154,6 +154,8 @@ class AxNode:
     properties: dict[str, Any]
     backend_node_id: int | None = None
     conn: Any = None  # CDP session of the element's frame
+    frame: str = ""  # frame id
+    foreign: str | None = None  # origin of its frame, when not the page's own
     row: tuple[int, str] | None = None  # its list row's first text: backend id, text
 
     def render(self) -> str:
@@ -182,6 +184,8 @@ class AxNode:
             flags.append("expanded" if self.properties["expanded"] else "collapsed")
         if flags:
             bits.append("[" + ", ".join(flags) + "]")
+        if self.foreign:
+            bits.append(f"(frame of {self.foreign})")
         return " ".join(bits)
 
 
@@ -194,6 +198,7 @@ class AriaDriver:
         self._parent_of: dict[str, str] = {}
         self._node_of_backend: dict[int, str] = {}
         self._frames: dict[str, Any] = {}  # target id → session of a cross-origin iframe
+        self._frame_of: dict[str, tuple[str, str]] = {}
         self._owner: dict[int, tuple[Any, int]] = {}  # id(session) → its <iframe> element
         # What the last snapshot could not read, for the caller to be told.
         self.blind_spots: list[str] = []
@@ -218,20 +223,31 @@ class AriaDriver:
         backend_key: dict[tuple[int, int], str] = {}  # (session, backend id) → key
         roots: list[str] = []
         self._owner = {}
+        self._frame_of = {}  # key prefix → (frame id, origin)
 
         async def read(conn: Any, frame_id: Any, prefix: str) -> str | None:
             nodes = await conn.send(self._cdp.accessibility.get_full_ax_tree(frame_id=frame_id))
             for raw in nodes:
                 key = f"{prefix}/{raw.node_id}"
                 raws[key] = (conn, prefix, raw)
-                if raw.backend_dom_node_id:
+                if raw.backend_dom_node_id and not raw.ignored:  # a hidden iframe is ignored
                     backend_key.setdefault((id(conn), int(raw.backend_dom_node_id)), key)
             return f"{prefix}/{nodes[0].node_id}" if nodes else None
 
-        async def walk(conn: Any, tree: Any, parent: str | None) -> None:
+        async def origin_of(conn: Any, frame: Any, owner: int, parent_origin: str) -> str:
+            if frame.security_origin != "://":
+                return frame.security_origin
+            # srcdoc, about:blank…: the embedder's origin, unless sandboxed.
+            obj = await conn.send(self._cdp.dom.resolve_node(
+                backend_node_id=self._cdp.dom.BackendNodeId(owner)))
+            shared = await self._call_on(
+                (conn, obj.object_id), "function() { return !!this.contentDocument; }")
+            return parent_origin if shared else "an isolated document"
+
+        async def walk(conn: Any, tree: Any, parent: str | None, origin: str) -> None:
             """One session: its root frame, then the frames living in it."""
-            prefix = str(len(prefixes))
-            prefixes.append(prefix)
+            prefix = str(len(self._frame_of))
+            self._frame_of[prefix] = (str(tree.frame.id_), origin)
             root = await read(conn, tree.frame.id_, prefix)
             if root is None:
                 return
@@ -242,11 +258,12 @@ class AriaDriver:
                     owner, _ = await conn.send(self._cdp.dom.get_frame_owner(child.frame.id_))
                     key = backend_key.get((id(conn), int(owner)))
                     if key:  # else the iframe itself is hidden
-                        await walk(conn, child, key)
+                        await walk(conn, child, key,
+                                   await origin_of(conn, child.frame, int(owner), origin))
 
-        prefixes: list[str] = []
         await self._session_ready(self.tab)
-        await walk(self.tab, await self.tab.send(self._cdp.page.get_frame_tree()), None)
+        top = await self.tab.send(self._cdp.page.get_frame_tree())
+        await walk(self.tab, top, None, top.frame.security_origin)
 
         # Cross-origin iframes are separate targets, whose id is the frame's.
         # One can sit inside another, so keep going while owners turn up.
@@ -270,7 +287,10 @@ class AriaDriver:
                         self._frames[target.target_id] = child
                     await self._session_ready(child)
                     self._owner[id(child)] = (conn, int(owner))
-                    await walk(child, await child.send(self._cdp.page.get_frame_tree()), key)
+                    tree = await child.send(self._cdp.page.get_frame_tree())
+                    origin = tree.frame.security_origin
+                    await walk(child, tree, key,
+                               origin if origin != "://" else "an isolated document")
                     sessions.append(child)
         return raws, inside, roots
 
@@ -345,7 +365,7 @@ class AriaDriver:
             if key in visited:
                 continue
             visited.add(key)
-            conn, _, raw = raws[key]
+            conn, prefix, raw = raws[key]
             kids = children(key)
             for kid in kids:
                 self._parent_of[kid] = key
@@ -372,10 +392,13 @@ class AriaDriver:
             elif role == "Iframe" and not kids and backend and conn is self.tab:
                 unread.append(backend)
             if role in _INTERACTIVE_ROLES and not raw.ignored and not atomic:
+                frame, origin = self._frame_of[prefix]
                 interactive.append(AxNode(
                     idx=len(interactive), node_id=key, role=role, name=name, value=value,
                     description=_val(raw.description), properties=props,
-                    backend_node_id=backend, conn=conn, row=row_of(row) if row else None,
+                    backend_node_id=backend, conn=conn, frame=frame,
+                    foreign=origin if origin != self._frame_of["0"][1] else None,
+                    row=row_of(row) if row else None,
                 ))
             atomic = atomic or role in _ATOMIC_ROLES
             stack.extend((k, row, atomic) for k in reversed(kids))
@@ -472,8 +495,8 @@ class AriaDriver:
             return None
         label = f'{node.role} "{node.name}"'
         found = [n for n in await self._scan()
-                 if (n.role, n.name, n.row and n.row[1])
-                 == (node.role, node.name, node.row and node.row[1])]
+                 if (n.frame, n.role, n.name, n.row and n.row[1])
+                 == (node.frame, node.role, node.name, node.row and node.row[1])]
         if len(found) == 1 and (node.name or node.row):
             found[0].idx = idx
             self._index[idx] = found[0]
@@ -619,7 +642,7 @@ class AriaDriver:
             # and collapsing them into `[18-20] repeat×3: combobox` invites
             # the caller to act on the wrong one.
             if best_p and best_reps >= 2 and any(
-                    not nodes[i + k].name for k in range(best_p)):
+                    not nodes[i + k].name or nodes[i + k].foreign for k in range(best_p)):
                 best_p, best_reps = 0, 0
             # Never collapse a run we have field detail for — the whole point
             # of `extra` is a per-element selector, which a group line drops.
@@ -1048,7 +1071,8 @@ class AriaDriver:
                 else:
                     continue
                 scored.append((score, {"idx": n.idx, "role": n.role,
-                                       "name": n.name[:80], "score": score}))
+                                       "name": n.name[:80], "score": score,
+                                       **({"frame": n.foreign} if n.foreign else {})}))
                 break
         scored.sort(key=lambda t: -t[0])
         picked = [d for _, d in scored[:limit]]
@@ -1369,14 +1393,21 @@ class AriaDriver:
 
         Refreshes snapshot, scores by name/value match. Returns the best idx
         or None if nothing matches well. fuzzy=True does substring + lowercase
-        match; fuzzy=False requires exact name match.
+        match; fuzzy=False requires exact name match. An element in a frame of
+        another origin is returned only when the page itself has no match.
         """
         await self.snapshot()
+        own = await self._best_match(text, role_hint, fuzzy, foreign=False)
+        return own if own is not None else await self._best_match(
+            text, role_hint, fuzzy, foreign=True)
+
+    async def _best_match(self, text: str, role_hint: str | None, fuzzy: bool,
+                          foreign: bool) -> int | None:
         target = fold(text)
         exact: list[int] = []
         best_idx, best_score = None, 0
         for n in self._index.values():
-            if role_hint and n.role != role_hint:
+            if role_hint and n.role != role_hint or bool(n.foreign) != foreign:
                 continue
             for hay in (n.name, n.value or ""):
                 if not hay:
@@ -1444,6 +1475,10 @@ class AriaDriver:
             )
             if idx is None:
                 skipped.append(label)
+                continue
+            if origin := self._index[idx].foreign:
+                # A label alone must not hand a value to an embedded third party.
+                skipped.append(f"{label} (only in a frame of {origin}; use aria_type to insist)")
                 continue
             ok = await self.type(idx, value, clear=clear_first)
             (filled if ok else skipped).append(label)

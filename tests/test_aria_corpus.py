@@ -11,6 +11,7 @@ import functools
 import http.server
 import json
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -73,7 +74,7 @@ async def _click(call, text, **args):
 async def test_tree(page, name):
     call = await page(name)
     snap = await call("aria_snapshot", max_items=200, force_refresh=True)
-    got = "\n".join([snap["tree"], *(f"blind: {b.split(' at ')[0]}" for b in snap.get("blind_spots", []))]) + "\n"
+    got = "\n".join([re.sub(r"(localhost):\d+", r"\1", snap["tree"]), *(f"blind: {b.split(' at ')[0]}" for b in snap.get("blind_spots", []))]) + "\n"
     expected = CORPUS / f"{name}.txt"
     if os.environ.get("UMBRA_UPDATE_CORPUS"):
         expected.write_text(got, encoding="utf-8")
@@ -103,6 +104,28 @@ async def test_coordinates_reach_into_a_cross_origin_frame(page):
     rect = await call("element_rect", idx=idx)
     await call("click_at", x=rect["cx"], y=rect["cy"])
     assert (await call("find_by_text", text="Cross clicked"))["found"]
+
+
+async def test_a_label_never_fills_another_origin(page):
+    call = await page("nested")
+    res = await call("fill_form", fields={"Cross input": "secret", "Inner": "mine"})
+    assert res["filled"] == ["Inner"] and "frame of http://localhost" in res["skipped"][0]
+    # The page's own element wins over a better match in the foreign frame.
+    await call("evaluate", expression="document.body.append(Object.assign("
+                                      "document.createElement('button'), {textContent: 'Cross origin shop'}))")
+    assert "frame" not in await call("find_by_text", text="Cross origin")
+    assert (await call("find_by_text", text="Cross input"))["frame"].startswith("http://localhost")
+
+
+async def test_an_element_is_not_followed_into_another_frame(page):
+    call = await page("nested")
+    await call("evaluate", expression="document.body.append(Object.assign("
+                                      "document.createElement('button'), {id: 'b', textContent: 'Cross origin'}))")
+    await call("evaluate", expression="cross.remove()")
+    own = (await call("find_by_text", text="Cross origin"))["idx"]
+    await call("evaluate", expression="b.remove(); document.body.append(cross)")
+    await call("evaluate", await_promise=True, expression="new Promise(r => cross.onload = r).then(() => 1)")
+    assert "re-snapshot" in (await call("aria_click", idx=own))["why"]
 
 
 async def test_reused_row_is_followed_or_refused(page):

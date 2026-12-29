@@ -1118,7 +1118,8 @@ async def aria_snapshot(tab_id: str, max_items: int = 60,
     """ARIA tree of interactive elements w/ `idx` for click/type. ~50ms. Call BEFORE
     first interaction + after any DOM change (idx invalidates). Reaches into shadow
     roots and iframes (cross-origin too). `blind_spots` lists what it can't read, such
-    as a canvas app: use screenshot + click_at there. Repeats group as
+    as a canvas app: use screenshot + click_at there. `(frame of ORIGIN)` marks elements
+    of an embedded third party: what you type there goes to them. Repeats group as
     `[12-77] cycle×13: link('A'),link('B')` (lossless — click any idx in range).
 
     `only`: comma-separated roles to keep, or 'form' for a whole form — every
@@ -1174,6 +1175,7 @@ async def aria_snapshot(tab_id: str, max_items: int = 60,
             tree += "\n(no ARIA role — reach by selector: " + "; ".join(
                 f"{o['sel']} {o['text']!r}" for o in orphans) + ")"
     data = _compact({
+        "_untrusted": True,
         "tree": tree,
         "count": len(nodes),
         **({"blind_spots": drv.blind_spots} if drv.blind_spots else {}),
@@ -1382,7 +1384,7 @@ async def find_all_by_text(tab_id: str, text: str, role_hint: str | None = None,
     Ex: find_all_by_text('t0', 'Add') → {"matches":[{"idx":11,"role":"button",...}]}"""
     matches = await _get_aria(tab_id).find_all_by_text(
         text, role_hint=role_hint, limit=limit)
-    return _compact({"matches": matches, "count": len(matches)})
+    return _compact({"_untrusted": True, "matches": matches, "count": len(matches)})
 
 
 @mcp.tool()
@@ -1417,7 +1419,8 @@ async def find_by_text(tab_id: str, text: str, role_hint: str | None = None,
 
     Ex: find_by_text('t0', 'Sign in', role_hint='button') → {"idx":3,"found":true}"""
     idx = await _get_aria(tab_id).find_by_text(text, role_hint=role_hint)
-    data = _compact({"idx": idx, "found": idx is not None})
+    foreign = idx is not None and _get_aria(tab_id)._index[idx].foreign
+    data = _compact({"idx": idx, "found": idx is not None, **({"frame": foreign} if foreign else {})})
     return _maybe_dedup(tab_id, "find_by_text",
                          {"tab_id": tab_id, "text": text, "role_hint": role_hint},
                          data, force_refresh=force_refresh)
@@ -1426,7 +1429,7 @@ async def find_by_text(tab_id: str, text: str, role_hint: str | None = None,
 @mcp.tool()
 async def fill_form(tab_id: str, fields: dict[str, str], clear: bool = True) -> dict[str, Any]:
     """Fill N inputs from {label:value} in one call. Labels fuzzy-match placeholder/
-    aria-label/<label>. Beats N aria_type round-trips.
+    aria-label/<label>. Beats N aria_type round-trips. Never fills a frame of another origin.
 
     Ex: fill_form('t0', {'email':'a@b.c','password':'hunter2'}) → {"filled":["email","password"],"missed":[]}"""
     res = await _get_aria(tab_id).fill_form(fields, clear_first=clear)
@@ -1439,7 +1442,7 @@ async def current_state(tab_id: str, force_refresh: bool = False) -> dict[str, A
     Good first move after `navigate`. Dedups identical state.
 
     Ex: current_state('t0') → {"url":"...","title":"...","h1_h2":[...],"forms":[...],"interactive_count":42}"""
-    data = _compact(await _get_aria(tab_id).current_state(), max_str=500)
+    data = _compact({"_untrusted": True, **await _get_aria(tab_id).current_state()}, max_str=500)
     return _maybe_dedup(tab_id, "current_state", {"tab_id": tab_id},
                          data, force_refresh=force_refresh)
 

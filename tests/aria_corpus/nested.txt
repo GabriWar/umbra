@@ -4,7 +4,7 @@
 [3] button "Deep"
 [4] textbox "Inner"
 [5] textbox "Delegated"
-[6] button "Cross origin"
-[7] textbox "Cross input"
+[6] button "Cross origin" (frame of http://localhost)
+[7] textbox "Cross input" (frame of http://localhost)
 [8] button "Fallback node"
 [9] button "After"
