@@ -1,0 +1,18 @@
+[0] link "Homepage"
+[1] button "Search or jump to…"
+[2] link "Code"
+[3] link "Issues 12"
+[4] button "Label" [collapsed]
+[5] button "Sort" [expanded]
+[6] menuitemradio "Newest" [checked=true]
+[7] menuitemradio "Oldest" [checked=false]
+[8] link "Crash on start"
+[9] link "2 comments"
+[10] link "Docs typo"
+[11] link "1 comment"
+[12] button "Toggle diff contents" [expanded]
+[13] checkbox "Viewed" [checked=false]
+[14] tab "Write"
+[15] tab "Preview"
+[16] textbox "Comment body"
+[17] button "Submit new issue" [disabled]

@@ -1,0 +1,4 @@
+[0] link "Inbox"
+[1] link "My issues"
+[2-6] repeat×5: button('Change status')
+[7] button "Display" [collapsed]

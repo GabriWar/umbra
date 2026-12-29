@@ -1,0 +1,9 @@
+[0] button "PROJ-1 Fix login. Use the enter key to load the work item."
+[1] button "Actions"
+[2] button "PROJ-2 Add export. Use the enter key to load the work item."
+[3] button "Actions"
+[4] textbox "Summary" [required]
+[5] combobox
+[6] date "Due date"
+[7] textbox (value: "Steps to reproduce")
+[8] button "Create" [disabled]

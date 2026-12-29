@@ -1,0 +1,10 @@
+<!doctype html><title>Board</title>
+<!-- cards are buttons inside list items, react-select inputs named only by their wrapper, rich
+     text editor in an iframe body (designMode) -->
+<div role="region" aria-label="To Do"><ul><li><div role="button" tabindex="0" aria-label="PROJ-1 Fix login. Use the enter key to load the work item.">PROJ-1</div><button aria-label="Actions"></button></li>
+<li><div role="button" tabindex="0" aria-label="PROJ-2 Add export. Use the enter key to load the work item.">PROJ-2</div><button aria-label="Actions"></button></li></ul></div>
+<section role="dialog" aria-label="Create"><label for="sum">Summary <span aria-hidden="true">*</span></label><input id="sum" required>
+<div id="priority-field"><input role="combobox" aria-expanded="false" id="react-select-3-input"></div>
+<label for="due">Due date</label><input type="date" id="due">
+<iframe title="Description" srcdoc="<body contenteditable='true'><p>Steps to reproduce</p></body>"></iframe>
+<button aria-disabled="true">Create</button></section>

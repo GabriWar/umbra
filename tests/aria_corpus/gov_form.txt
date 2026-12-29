@@ -1,0 +1,16 @@
+[0] link "Enter your date of birth"
+[1] textbox "الاسم الكامل" [required]
+[2] textbox "Número do CPF" [invalid: ""]
+[3] textbox "Day"
+[4] textbox "Month"
+[5] textbox "Year"
+[6] radio "نعم" [checked=false]
+[7] radio "لا" [checked=true]
+[8] combobox "Província" (value: "—")
+[9] option "—"
+[10] option "São Paulo"
+[11] option "Ceará"
+[12] datetime "Appointment"
+[13] button "Attach proof" (value: "No file chosen")
+[14] button "Help with this question" [collapsed]
+[15] button "إرسال"

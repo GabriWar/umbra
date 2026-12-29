@@ -1,0 +1,8 @@
+<!doctype html><title>Design</title><style>body{margin:0}</style>
+<!-- the document is one canvas; only the chrome around it is DOM -->
+<div role="toolbar" aria-label="Tools"><button aria-pressed="true" aria-label="Move"></button><button aria-pressed="false" aria-label="Frame"></button></div>
+<div role="tree" aria-label="Layers" aria-owns="l2 l1"></div>
+<div role="treeitem" id="l1" aria-level="1" aria-selected="false">Background</div>
+<div role="treeitem" id="l2" aria-level="1" aria-selected="true" aria-expanded="false">Card</div>
+<canvas width="600" height="300" tabindex="0"></canvas><canvas width="16" height="16"></canvas>
+<div aria-label="Design panel" role="region"><input aria-label="X" value="120"><input aria-label="Y" value="48"><input type="color" aria-label="Fill" value="#ff0000"></div>

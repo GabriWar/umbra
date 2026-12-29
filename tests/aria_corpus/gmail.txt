@@ -1,0 +1,24 @@
+[0] textbox "Search mail"
+[1] button "Search mail"
+[2] button "Compose"
+[3] link "Inbox 3 unread"
+[4] link "Sent"
+[5] checkbox "Select" [checked=mixed]
+[6] button "Refresh"
+[7] button "Newer" [disabled]
+[8] gridcell "Ana Souza"
+[9] checkbox "Ana Souza" [checked=false]
+[10] gridcell "Ana Souza"
+[11] gridcell "Quarterly report"
+[12] link "Quarterly report"
+[13] gridcell "Dec 28"
+[14] gridcell "Build bot"
+[15] checkbox "Build bot" [checked=true]
+[16] gridcell "Build bot"
+[17] gridcell "Deploy finished"
+[18] link "Deploy finished"
+[19] gridcell "Dec 27"
+[20] combobox "To recipients"
+[21] textbox "Subject"
+[22] textbox "Message Body"
+[23] button "Send (Ctrl-Enter)"

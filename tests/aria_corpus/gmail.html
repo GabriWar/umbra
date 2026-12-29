@@ -1,0 +1,15 @@
+<!doctype html><title>Inbox</title>
+<!-- role=grid of role=row, icon buttons named by aria-label or data-tooltip, compose dialog with
+     chips, a contenteditable body and a toolbar -->
+<div role="search"><form><input aria-label="Search mail" placeholder="Search mail"><button aria-label="Search mail" type="button"></button></form></div>
+<div role="navigation"><div role="button" tabindex="0">Compose</div>
+<a href="#inbox" aria-label="Inbox 3 unread" tabindex="0">Inbox</a><a href="#sent">Sent</a></div>
+<div role="main"><div role="toolbar"><div role="checkbox" aria-checked="mixed" aria-label="Select" tabindex="0"></div>
+<div role="button" tabindex="0" aria-label="Refresh"></div><div role="button" aria-disabled="true" aria-label="Newer"></div></div>
+<table role="grid"><tbody>
+<tr role="row" tabindex="-1"><td role="gridcell"><div role="checkbox" aria-checked="false" aria-labelledby="s1"></div></td><td role="gridcell"><span id="s1">Ana Souza</span></td><td role="gridcell"><a href="#m1">Quarterly report</a></td><td role="gridcell">Dec 28</td></tr>
+<tr role="row" tabindex="-1"><td role="gridcell"><div role="checkbox" aria-checked="true" aria-labelledby="s2"></div></td><td role="gridcell"><span id="s2">Build bot</span></td><td role="gridcell"><a href="#m2">Deploy finished</a></td><td role="gridcell">Dec 27</td></tr>
+</tbody></table></div>
+<div role="dialog" aria-label="New Message"><input role="combobox" aria-label="To recipients" aria-expanded="false">
+<input name="subjectbox" aria-label="Subject"><div contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message Body"></div>
+<div role="button" tabindex="0" aria-label="Send &#x202a;(Ctrl-Enter)&#x202c;">Send</div></div>

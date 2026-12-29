@@ -1,0 +1,18 @@
+<!doctype html><title>Nesting</title>
+<!-- shadow root > iframe > closed shadow root, a cross-origin iframe, delegated focus,
+     canvas with accessible fallback content -->
+<button>Before</button><x-host id="host"></x-host><x-field></x-field>
+<iframe id="cross" width="300" height="60"></iframe>
+<canvas width="200" height="100"><button>Fallback node</button></canvas><button>After</button>
+<script>
+const shadow = host.attachShadow({mode: 'open'});
+shadow.innerHTML = '<button>In shadow</button><iframe width="300" height="60"></iframe>';
+shadow.lastChild.srcdoc = '<button>In frame</button><div id="k"></div><script>'
+  + 'k.attachShadow({mode: "closed"}).innerHTML = "<button>Deep</button><input aria-label=Inner>";'
+  + 'k.addEventListener("click", () => { top.deepClicked = true; });<\/script>';
+customElements.define('x-field', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({mode: 'open', delegatesFocus: true})
+    .innerHTML = '<label>Delegated<input></label>'; }
+});
+cross.src = location.href.replace('127.0.0.1', 'localhost').replace('nested.html', 'nested_child.html');
+</script>

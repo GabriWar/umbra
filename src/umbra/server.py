@@ -896,6 +896,7 @@ async def close(tab_id: str) -> dict[str, Any]:
     Ex: close('t0') → {"closed":true}"""
     entry = _state["tabs"].pop(tab_id, None)
     if entry and entry["tab"]:
+        await entry["driver"].close_frames()
         await entry["tab"].close()
     # Chrome exits with its last tab — drop the now-dead browser from the
     # registry so the next spawn launches a fresh one instead of reusing a
@@ -1115,7 +1116,9 @@ async def aria_snapshot(tab_id: str, max_items: int = 60,
                           fields: bool = False,
                           within: str | None = None) -> dict[str, Any]:
     """ARIA tree of interactive elements w/ `idx` for click/type. ~50ms. Call BEFORE
-    first interaction + after any DOM change (idx invalidates). Repeats group as
+    first interaction + after any DOM change (idx invalidates). Reaches into shadow
+    roots and iframes (cross-origin too). `blind_spots` lists what it can't read, such
+    as a canvas app: use screenshot + click_at there. Repeats group as
     `[12-77] cycle×13: link('A'),link('B')` (lossless — click any idx in range).
 
     `only`: comma-separated roles to keep, or 'form' for a whole form — every
@@ -1173,6 +1176,7 @@ async def aria_snapshot(tab_id: str, max_items: int = 60,
     data = _compact({
         "tree": tree,
         "count": len(nodes),
+        **({"blind_spots": drv.blind_spots} if drv.blind_spots else {}),
     }, max_str=8000 if fields else 4000)
     return _maybe_dedup(tab_id, "aria_snapshot",
                          {"tab_id": tab_id, "max_items": max_items,
@@ -1187,7 +1191,8 @@ async def aria_click(tab_id: str, idx: int) -> dict[str, Any]:
 
     `ok:false` now means the element genuinely did not activate (neither the
     key press nor the DOM fallback produced a click event) — a real signal, not
-    noise. Re-snapshot and check the idx.
+    noise. Re-snapshot and check the idx. Also refused when the page has since put
+    something else at that idx (virtual lists do); an element that merely moved is followed.
 
     A click that navigates (submit buttons, links) returns
     `{"ok":true,"navigated":true,"url":"..."}` — no follow-up `current_state`
@@ -1220,6 +1225,8 @@ async def combo_select(tab_id: str, idx: int, value: str | None = None,
     Ex: combo_select('t0', 19, 'Nowhere')
         → {"ok":false,"why":"no option matches 'Nowhere'","options":[…]}"""
     drv = _get_aria(tab_id)
+    if why := await drv.recheck(idx):
+        return {"ok": False, "why": why}
     if value is None:
         return _compact(await drv.combo_options(idx, timeout_s=timeout_s))
     return _compact(await drv.combo_select(idx, value, timeout_s=timeout_s))
@@ -1251,9 +1258,12 @@ async def set_field(tab_id: str, value: Any, idx: int | None = None,
     if idx is None and not selector:
         return {"ok": False, "why": "pass either idx or selector"}
     if selector is None:
-        selector = await _get_aria(tab_id).selector_for(idx)  # type: ignore[arg-type]
+        drv = _get_aria(tab_id)
+        if why := await drv.recheck(idx):  # type: ignore[arg-type]
+            return {"ok": False, "why": why}
+        selector = await drv.selector_for(idx)  # type: ignore[arg-type]
         if not selector:
-            return {"ok": False, "why": f"could not resolve a selector for idx {idx}"}
+            return _compact(await drv.set_value(idx, value))  # type: ignore[arg-type]
     res = await tab_utils.set_field(_get_tab(tab_id), selector, value)
     if isinstance(res, dict):
         res.setdefault("selector", selector)
@@ -1293,20 +1303,29 @@ async def set_fields(tab_id: str, fields: dict[str, Any],
     resolved: dict[str, Any] = {}
     key_of: dict[str, str] = {}   # selector → original key, for the report
     unresolved: dict[str, str] = {}
+    by_idx: dict[str, Any] = {}   # in a shadow root or iframe: no selector gets there
     for key, value in fields.items():
         k = str(key).strip()
         if k.lstrip("-").isdigit():
+            if why := await drv.recheck(int(k)):
+                unresolved[k] = why
+                continue
             sel = await drv.selector_for(int(k))
             if not sel:
-                unresolved[k] = f"idx {k} not in the current snapshot — re-snapshot"
+                by_idx[k] = value
                 continue
         else:
             sel = k
         resolved[sel] = value
         key_of[sel] = k
+    # Submitting can navigate, so it goes with whichever batch runs last.
     res = await tab_utils.set_fields(_get_tab(tab_id), resolved,
-                                     submit=submit) if resolved else {
+                                     submit=submit and not by_idx) if resolved else {
         "ok": False, "results": {}}
+    for k, value in by_idx.items():
+        r = await drv.set_value(int(k), value, submit=submit and k == list(by_idx)[-1])
+        res["submitted"] = r.pop("submitted", False)
+        res.setdefault("results", {})[k] = r
     now: dict[str, Any] = {}
     failed: dict[str, str] = dict(unresolved)
     for sel, r in (res.get("results") or {}).items():
@@ -1343,6 +1362,8 @@ async def element_rect(tab_id: str, idx: int, scroll_into_view: bool = True) -> 
     `evaluate`. Returns {x,y,w,h,cx,cy}; cx/cy is the click point.
 
     Ex: element_rect('t0', 12) → {"ok":true,"x":100,"y":480,"cx":143,"cy":496}"""
+    if why := await _get_aria(tab_id).recheck(idx):
+        return {"ok": False, "why": why}
     r = await _get_aria(tab_id).rect(idx, scroll_into_view=scroll_into_view)
     if r is None:
         return {"ok": False, "why": f"idx {idx} has no layout box (hidden or detached)"}
@@ -1378,6 +1399,8 @@ async def aria_type(tab_id: str, idx: int, text: str, clear: bool = True,
 
     Ex: aria_type('t0', 1, 'me@example.com') → {"ok":true}
     Ex: aria_type('t0', 1, 'me@example.com', submit=True) → {"ok":true,"submitted":true}"""
+    if why := await _get_aria(tab_id).recheck(idx):
+        return {"ok": False, "why": why}
     ok = await _get_aria(tab_id).type(idx, text, clear=clear, jitter=humanize)
     out: dict[str, Any] = {"ok": ok}
     if ok and submit:

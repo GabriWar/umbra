@@ -1,0 +1,19 @@
+<!doctype html><title>Issues</title>
+<!-- virtual list of plain divs moved with transforms; all row controls share one label -->
+<style>.v{height:90px;overflow:auto}.i{height:3000px;position:relative}.r{position:absolute;height:30px}</style>
+<nav><a href="#inbox">Inbox</a><a href="#mine">My issues</a></nav>
+<div class="v" id="box"><div class="i" id="inner"></div></div><p id="log"></p>
+<button aria-haspopup="menu" aria-expanded="false">Display</button>
+<script>
+const rows = [...Array(5)].map((_, i) => {
+  const d = document.createElement('div'); d.className = 'r';
+  d.innerHTML = '<span></span> <button>Change status</button>';
+  d.lastChild.onclick = () => { log.textContent = 'status of ' + d.firstChild.textContent; };
+  inner.append(d); return d;
+});
+window.draw = first => rows.forEach((d, i) => {
+  const n = first + (((i - first) % 5) + 5) % 5;
+  d.style.transform = `translateY(${n * 30}px)`; d.firstChild.textContent = 'ENG-' + (100 + n);
+});
+draw(0);
+</script>

@@ -1,0 +1,8 @@
+[0] button "Move"
+[1] button "Frame"
+[2] treeitem "Card" [collapsed]
+[3] treeitem "Background"
+[4] textbox "X" (value: "120")
+[5] textbox "Y" (value: "48")
+[6] color "Fill" (value: "#ff0000")
+blind: canvas 600x300

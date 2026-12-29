@@ -21,8 +21,11 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 import nodriver as uc
 
@@ -38,7 +41,32 @@ _INTERACTIVE_ROLES = frozenset({
     # out, the whole calendar was invisible and the only way to pick a date
     # was guessing library-specific CSS classes.
     "gridcell",
+    "date", "time", "datetime", "color",
 })
+
+# Chrome reports these native controls under internal names, not ARIA roles.
+_NATIVE_ROLES = {"Date": "date", "InputTime": "time", "DateTime": "datetime",
+                 "ColorWell": "color", "DisclosureTriangle": "button"}
+
+# Their own sub-fields and picker button say nothing the control itself doesn't.
+_ATOMIC_ROLES = frozenset({"date", "time", "datetime"})
+
+# What a list row can be. Virtual lists reuse one row's DOM for another item.
+_ROW_ROLES = frozenset({"row", "listitem", "treeitem", "option", "article"})
+
+# Direction marks and other invisible controls that sites put in labels. ZWJ and
+# ZWNJ stay: emoji and Persian words need them.
+_INVISIBLE = re.compile("[\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\u00ad]")
+
+
+def fold(text: str) -> str:
+    """Form in which two labels that look the same compare equal, whatever
+    their case, width, direction marks or spacing."""
+    text = "".join(c for c in unicodedata.normalize("NFKC", text)
+                   if unicodedata.category(c) != "Cf")
+    # casefold() turns the Turkish İ into i + a combining dot.
+    return " ".join(text.casefold().replace("\u0307", "").split())
+
 
 # Roles that group structure — useful as landmarks in the rendered tree.
 _LANDMARK_ROLES = frozenset({
@@ -53,7 +81,7 @@ _TOGGLE_ROLES = frozenset({"checkbox", "radio", "switch", "menuitemcheckbox",
 # Roles that hold a *value* a caller may want to fill — the `only='form'` alias.
 _FIELD_ROLES = frozenset({
     "textbox", "searchbox", "combobox", "listbox", "checkbox", "radio",
-    "switch", "slider", "spinbutton",
+    "switch", "slider", "spinbutton", "date", "time", "datetime", "color",
 })
 
 # Builds a unique CSS selector for `this`. Shared by selector_for/describe_field
@@ -65,6 +93,10 @@ _SELECTOR_JS = """
         catch (e) { return false; }
     };
     const selectorFor = (node) => {
+        // Selectors are run against the top document, which cannot see into
+        // shadow roots or frames: there it would match nothing, or worse,
+        // some other element.
+        if (window !== window.top || node.getRootNode() !== document) return null;
         if (node.id) return '#' + esc(node.id);
         // A name is only a selector if it identifies ONE element. Radio groups
         // and checkbox groups share theirs, so `input[name="size"]` would point
@@ -114,13 +146,15 @@ _FORCE_TOGGLE_JS = """function() {
 class AxNode:
     """One element from the accessibility tree."""
     idx: int
-    node_id: int
+    node_id: str
     role: str
     name: str
     value: str | None
     description: str | None
     properties: dict[str, Any]
     backend_node_id: int | None = None
+    conn: Any = None  # CDP session of the element's frame
+    row: tuple[int, str] | None = None  # its list row's first text: backend id, text
 
     def render(self) -> str:
         """One-line representation for an LLM prompt."""
@@ -144,6 +178,8 @@ class AxNode:
             flags.append(f"checked={'true' if state in (True, 'true') else state or 'false'}")
         elif self.properties.get("checked") in (True, "true", "mixed"):
             flags.append(f"checked={self.properties['checked']}")
+        if self.properties.get("expanded") is not None and self.role in ("button", "treeitem"):
+            flags.append("expanded" if self.properties["expanded"] else "collapsed")
         if flags:
             bits.append("[" + ", ".join(flags) + "]")
         return " ".join(bits)
@@ -157,6 +193,10 @@ class AriaDriver:
         self._index: dict[int, AxNode] = {}
         self._parent_of: dict[str, str] = {}
         self._node_of_backend: dict[int, str] = {}
+        self._frames: dict[str, Any] = {}  # target id → session of a cross-origin iframe
+        self._owner: dict[int, tuple[Any, int]] = {}  # id(session) → its <iframe> element
+        # What the last snapshot could not read, for the caller to be told.
+        self.blind_spots: list[str] = []
         self._cdp = uc.cdp
 
     async def snapshot(self) -> list[AxNode]:
@@ -164,83 +204,287 @@ class AriaDriver:
 
         Always fresh — no caching. Pages change too unpredictably (XHR loads,
         modal opens, navigation) and stale snapshots cause silent wrong-element
-        clicks. Cost is ~50ms which is acceptable.
+        clicks. Covers shadow roots and iframes, in reading order.
         """
-        try:
-            await self.tab.send(self._cdp.accessibility.enable())
-        except Exception:  # noqa: BLE001
-            pass
+        nodes = await self._scan()
+        self._index = {n.idx: n for n in nodes}
+        return nodes
 
-        result = await self.tab.send(self._cdp.accessibility.get_full_ax_tree())
-        # nodriver returns a list of AXNode CDP types (or sometimes a dict with
-        # a `nodes` key on older versions). Handle both, access via getattr.
-        nodes = result if isinstance(result, list) else getattr(result, "nodes", []) or []
+    async def _frame_trees(self) -> tuple[dict[str, Any], dict[str, list[str]], list[str]]:
+        """Every AX node of every frame, keyed "<frame>/<ax id>", plus each
+        <iframe> node's key → the keys of the document inside it."""
+        raws: dict[str, Any] = {}
+        inside: dict[str, list[str]] = {}
+        backend_key: dict[tuple[int, int], str] = {}  # (session, backend id) → key
+        roots: list[str] = []
+        self._owner = {}
+
+        async def read(conn: Any, frame_id: Any, prefix: str) -> str | None:
+            nodes = await conn.send(self._cdp.accessibility.get_full_ax_tree(frame_id=frame_id))
+            for raw in nodes:
+                key = f"{prefix}/{raw.node_id}"
+                raws[key] = (conn, prefix, raw)
+                if raw.backend_dom_node_id:
+                    backend_key.setdefault((id(conn), int(raw.backend_dom_node_id)), key)
+            return f"{prefix}/{nodes[0].node_id}" if nodes else None
+
+        async def walk(conn: Any, tree: Any, parent: str | None) -> None:
+            """One session: its root frame, then the frames living in it."""
+            prefix = str(len(prefixes))
+            prefixes.append(prefix)
+            root = await read(conn, tree.frame.id_, prefix)
+            if root is None:
+                return
+            (inside.setdefault(parent, []) if parent else roots).append(root)
+            for child in tree.child_frames or []:
+                # A frame can go away while the page is being read.
+                with contextlib.suppress(Exception):
+                    owner, _ = await conn.send(self._cdp.dom.get_frame_owner(child.frame.id_))
+                    key = backend_key.get((id(conn), int(owner)))
+                    if key:  # else the iframe itself is hidden
+                        await walk(conn, child, key)
+
+        prefixes: list[str] = []
+        await self._session_ready(self.tab)
+        await walk(self.tab, await self.tab.send(self._cdp.page.get_frame_tree()), None)
+
+        # Cross-origin iframes are separate targets, whose id is the frame's.
+        # One can sit inside another, so keep going while owners turn up.
+        pending = await self._iframe_targets()
+        sessions = [self.tab]
+        for conn in sessions:
+            for target in list(pending):
+                try:
+                    owner, _ = await conn.send(self._cdp.dom.get_frame_owner(
+                        self._cdp.page.FrameId(target.target_id)))
+                except Exception:  # noqa: BLE001
+                    continue  # belongs to another session, or another tab
+                pending.remove(target)
+                key = backend_key.get((id(conn), int(owner)))
+                if not key:
+                    continue
+                with contextlib.suppress(Exception):
+                    child = self._frames.get(target.target_id)
+                    if child is None:
+                        child = uc.core.connection.Connection(target=target, parent=self.tab)
+                        self._frames[target.target_id] = child
+                    await self._session_ready(child)
+                    self._owner[id(child)] = (conn, int(owner))
+                    await walk(child, await child.send(self._cdp.page.get_frame_tree()), key)
+                    sessions.append(child)
+        return raws, inside, roots
+
+    async def _session_ready(self, conn: Any) -> None:
+        with contextlib.suppress(Exception):
+            await conn.send(self._cdp.accessibility.enable())
+        with contextlib.suppress(Exception):
+            await conn.send(self._cdp.dom.enable())
+
+    async def _iframe_targets(self) -> list[Any]:
+        targets: list[Any] = []
+        with contextlib.suppress(Exception):
+            targets = [t for t in await self.tab.send(self._cdp.target.get_targets())
+                       if t.type_ == "iframe"]
+        live = {t.target_id for t in targets}
+        for gone in [t for t in self._frames if t not in live]:
+            with contextlib.suppress(Exception):
+                await self._frames.pop(gone).aclose()
+        return targets
+
+    async def close_frames(self) -> None:
+        for conn in self._frames.values():
+            with contextlib.suppress(Exception):
+                await conn.aclose()
+        self._frames.clear()
+
+    async def _scan(self) -> list[AxNode]:
+        raws, inside, roots = await self._frame_trees()
 
         def _val(thing: Any, default: Any = None) -> Any:
-            """Pull .value off CDP value-wrapped objects, fall back to thing."""
-            if thing is None:
-                return default
-            if hasattr(thing, "value"):
-                return thing.value
-            if isinstance(thing, dict):
-                return thing.get("value", default)
-            return thing
+            return default if thing is None or thing.value is None else thing.value
 
         # Ancestry for EVERY node, interactive or not: `within=` scopes a
         # snapshot to one container, and containers are usually generic divs
         # that never make the interactive list themselves.
         self._parent_of, self._node_of_backend = {}, {}
-        for raw in nodes:
-            nid = getattr(raw, "node_id", None) or getattr(raw, "nodeId", 0)
-            pid = getattr(raw, "parent_id", None) or getattr(raw, "parentId", None)
-            bid = (getattr(raw, "backend_dom_node_id", None)
-                   or getattr(raw, "backendDOMNodeId", None))
-            if nid:
-                if pid:
-                    self._parent_of[str(nid)] = str(pid)
-                if bid:
-                    self._node_of_backend[int(bid)] = str(nid)
-
         interactive: list[AxNode] = []
-        for raw in nodes:
-            role = _val(getattr(raw, "role", None), "")
-            if role not in _INTERACTIVE_ROLES:
+        canvases: list[tuple[Any, int]] = []
+        unread: list[int] = []
+        row_text: dict[str, tuple[int, str] | None] = {}
+
+        def children(key: str) -> list[str]:
+            _, prefix, raw = raws[key]
+            kids = [f"{prefix}/{c}" for c in raw.child_ids or []]
+            return [k for k in kids if k in raws] + inside.get(key, [])
+
+        def texts(key: str) -> Iterator[tuple[int | None, str]]:
+            """(backend id, text) of each piece of static text below a node."""
+            todo, seen = [key], set()
+            while todo:
+                cur = todo.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                raw = raws[cur][2]
+                if _val(raw.role) != "StaticText":
+                    todo.extend(reversed(children(cur)))
+                elif piece := str(_val(raw.name, "")).strip():
+                    yield raw.backend_dom_node_id and int(raw.backend_dom_node_id), piece
+
+        def row_of(key: str) -> tuple[int, str] | None:
+            if key not in row_text:
+                row_text[key] = next(((b, t) for b, t in texts(key) if b), None)
+            return row_text[key]
+
+        # Depth first: Chrome lists the tree level by level, which tears rows
+        # and forms apart. (node, enclosing row, inside an atomic control)
+        stack: list[tuple[str, str | None, bool]] = [(r, None, False) for r in reversed(roots)]
+        visited: set[str] = set()
+        while stack:
+            key, row, atomic = stack.pop()
+            if key in visited:
                 continue
-            if getattr(raw, "ignored", False):
+            visited.add(key)
+            conn, _, raw = raws[key]
+            kids = children(key)
+            for kid in kids:
+                self._parent_of[kid] = key
+            backend = int(raw.backend_dom_node_id) if raw.backend_dom_node_id else None
+            if backend and conn is self.tab:
+                self._node_of_backend[backend] = key
+            role = str(_val(raw.role, ""))
+            role = _NATIVE_ROLES.get(role, role)
+            if role in _ROW_ROLES and not raw.ignored:
+                row = key
+
+            # AXPropertyName enum → plain lower-case name.
+            props = {str(p.name).rsplit(".", 1)[-1].lower(): _val(p.value)
+                     for p in raw.properties or []}
+            name = _INVISIBLE.sub("", str(_val(raw.name, "") or "")).strip()
+            value = _val(raw.value)
+            if props.get("editable") and props.get("focusable") and role not in _INTERACTIVE_ROLES:
+                # A rich-text editor (contenteditable) with no role of its own.
+                role = "textbox"
+                value = value or " ".join(t for _, t in texts(key))[:80] or None
+
+            if role == "Canvas" and not kids and backend:
+                canvases.append((conn, backend))
+            elif role == "Iframe" and not kids and backend and conn is self.tab:
+                unread.append(backend)
+            if role in _INTERACTIVE_ROLES and not raw.ignored and not atomic:
+                interactive.append(AxNode(
+                    idx=len(interactive), node_id=key, role=role, name=name, value=value,
+                    description=_val(raw.description), properties=props,
+                    backend_node_id=backend, conn=conn, row=row_of(row) if row else None,
+                ))
+            atomic = atomic or role in _ATOMIC_ROLES
+            stack.extend((k, row, atomic) for k in reversed(kids))
+
+        # Rows built from plain divs have no role. When several elements share a
+        # label, each one's row is its largest ancestor holding no other of them.
+        alike: dict[tuple[str, str], list[AxNode]] = {}
+        for n in interactive:
+            if n.row is None:
+                alike.setdefault((n.role, n.name), []).append(n)
+        for group in alike.values():
+            if len(group) < 2:
                 continue
+            chains = []
+            for n in group:
+                chain, cur = [], self._parent_of.get(n.node_id)
+                while cur:
+                    chain.append(cur)
+                    cur = self._parent_of.get(cur)
+                chains.append(chain)
+            holds = Counter(key for chain in chains for key in chain)
+            for n, chain in zip(group, chains):
+                own = [k for k in chain if holds[k] == 1 and raws[k][0] is n.conn]
+                if own:
+                    n.row = row_of(own[-1])
 
-            name = _val(getattr(raw, "name", None), "") or ""
-            value = _val(getattr(raw, "value", None), None)
-            desc = _val(getattr(raw, "description", None), None)
-
-            props: dict[str, Any] = {}
-            for prop in getattr(raw, "properties", None) or []:
-                pname = getattr(prop, "name", None) or (prop.get("name") if isinstance(prop, dict) else "")
-                pval = _val(getattr(prop, "value", None) if not isinstance(prop, dict) else prop.get("value"))
-                if pname:
-                    # CDP hands back an AXPropertyName enum, so str() is
-                    # "AXPropertyName.CHECKED" — every lookup by "checked"
-                    # missed, which is why required/disabled/checked flags
-                    # never once showed up in a rendered tree.
-                    props[str(pname).rsplit(".", 1)[-1].lower()] = pval
-
-            node_id = getattr(raw, "node_id", None) or getattr(raw, "nodeId", 0)
-            backend = getattr(raw, "backend_dom_node_id", None) or getattr(raw, "backendDOMNodeId", None)
-
-            ax = AxNode(
-                idx=len(interactive), node_id=int(node_id),
-                role=role, name=name or "", value=value,
-                description=desc, properties=props,
-                backend_node_id=int(backend) if backend else None,
-            )
-            interactive.append(ax)
-
-        self._index = {n.idx: n for n in interactive}
+        self.blind_spots = await self._describe_blind(canvases, unread)
         return interactive
+
+    async def _describe_blind(self, canvases: list[tuple[Any, int]],
+                              unread: list[int]) -> list[str]:
+        """Areas a caller would otherwise believe to be empty."""
+        out: list[str] = []
+        for conn, backend in canvases[:5]:
+            box = await self._box(conn, backend)
+            if box and box["w"] >= 100 and box["h"] >= 50:  # smaller ones are decoration
+                out.append(f"canvas {box['w']:.0f}x{box['h']:.0f} at {box['x']:.0f},{box['y']:.0f}: "
+                           "drawn pixels, nothing in it is listed; use screenshot + click_at")
+        for backend in unread[:5]:
+            box = await self._box(self.tab, backend)
+            if box and box["w"] >= 20 and box["h"] >= 20:
+                out.append(f"iframe {box['w']:.0f}x{box['h']:.0f} at {box['x']:.0f},{box['y']:.0f}: "
+                           "empty, still loading or unreadable; use screenshot + click_at")
+        return out
+
+    async def _box(self, conn: Any, backend: int) -> dict[str, float] | None:
+        """Border box in the tab's viewport, through any cross-origin frames."""
+        try:
+            model = await conn.send(self._cdp.dom.get_box_model(
+                backend_node_id=self._cdp.dom.BackendNodeId(backend)))
+            x, y = min(model.border[0::2]), min(model.border[1::2])
+            w, h = max(model.border[0::2]) - x, max(model.border[1::2]) - y
+            while id(conn) in self._owner:
+                conn, owner = self._owner[id(conn)]
+                frame = await conn.send(self._cdp.dom.get_box_model(
+                    backend_node_id=self._cdp.dom.BackendNodeId(owner)))
+                x, y = x + frame.content[0], y + frame.content[1]
+            return {"x": x, "y": y, "w": w, "h": h}
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _still_there(self, node: AxNode) -> bool:
+        """Is this element still the one the snapshot listed? Virtual lists
+        scroll by writing the next item into the same DOM row."""
+        async def reads(backend: int, text: str) -> bool:
+            for raw in await node.conn.send(self._cdp.accessibility.get_partial_ax_tree(
+                    backend_node_id=self._cdp.dom.BackendNodeId(backend), fetch_relatives=False)):
+                if raw.name:
+                    return _INVISIBLE.sub("", str(raw.name.value)).strip() == text
+            return not text
+
+        try:
+            object_id = await self._object_of(node)
+            if not object_id or not await self._call_on(
+                    object_id, "function() { return this.isConnected; }"):
+                return False
+            if node.row is not None:
+                return await reads(node.row[0], _INVISIBLE.sub("", node.row[1]).strip())
+            if node.role in ("link", "menuitem", "tab", "gridcell"):
+                return await reads(node.backend_node_id, node.name)
+        except Exception as e:  # noqa: BLE001
+            log.debug("recheck failed at idx=%d: %s", node.idx, e)
+            return False
+        return True
+
+    async def recheck(self, idx: int) -> str | None:
+        """Make sure `idx` still points at what the snapshot showed. If the page
+        moved the element to another DOM node, follow it there; returns why the
+        index can't be used, or None when it can."""
+        node = self._index.get(idx)
+        if node is None or not node.backend_node_id:
+            return f"idx {idx} not in the current snapshot — re-snapshot"
+        if await self._still_there(node):
+            return None
+        label = f'{node.role} "{node.name}"'
+        found = [n for n in await self._scan()
+                 if (n.role, n.name, n.row and n.row[1])
+                 == (node.role, node.name, node.row and node.row[1])]
+        if len(found) == 1 and (node.name or node.row):
+            found[0].idx = idx
+            self._index[idx] = found[0]
+            return None
+        return (f"idx {idx} was {label}, but the page changed since the snapshot and "
+                "that element is gone or now shows something else — re-snapshot "
+                "(in a virtual list, scroll it back into view first)")
 
     def _is_descendant(self, node: AxNode, root_node_id: str) -> bool:
         """Walk an AX node's ancestry looking for `root_node_id`."""
-        seen, cur = set(), str(node.node_id)
+        seen, cur = set(), node.node_id
         while cur and cur not in seen:
             if cur == root_node_id:
                 return True
@@ -260,7 +504,7 @@ class AriaDriver:
             node = self._index.get(int(target))
             if not node:
                 return None, f"idx {target} is not in the current snapshot"
-            return str(node.node_id), None
+            return node.node_id, None
         try:
             doc = await self.tab.send(self._cdp.dom.get_document())
             dom_id = await self.tab.send(self._cdp.dom.query_selector(
@@ -318,7 +562,8 @@ class AriaDriver:
             line = n.render()
             info = (extra or {}).get(n.idx)
             if info:
-                bits = [f"sel={info['selector']}"] if info.get("selector") else []
+                bits = ([f"sel={info['selector']}"] if info.get("selector")
+                        else [f"in={info['inside']}, use idx"] if info.get("inside") else [])
                 # Only worth printing when the AX tree left the node nameless —
                 # that is exactly the case a caller cannot otherwise resolve.
                 if not n.name and info.get("label"):
@@ -397,41 +642,38 @@ class AriaDriver:
                 i += 1
         return "\n".join(out)
 
-    async def _resolve_node(self, idx: int) -> Any:
-        """Get a remote object handle to the DOM node behind an AX node."""
-        if idx not in self._index:
-            raise ValueError(f"No element at index {idx} — snapshot first")
-        node = self._index[idx]
-        if not node.backend_node_id:
-            raise ValueError(f"AX node {idx} has no DOM backing — cannot interact")
-        result = await self.tab.send(self._cdp.dom.resolve_node(
-            backend_node_id=node.backend_node_id,
-        ))
-        return result
-
-    async def _object_id(self, idx: int) -> str | None:
-        """RemoteObjectId for the DOM node behind an AX index, or None."""
+    async def _object_id(self, idx: int) -> tuple[Any, str] | None:
+        """Handle for `_call_on` on the DOM node behind an AX index, or None."""
         node = self._index.get(idx)
-        if not node or not node.backend_node_id:
+        return await self._object_of(node) if node else None
+
+    async def _object_of(self, node: AxNode) -> tuple[Any, str] | None:
+        """(session, RemoteObjectId): object ids only mean something in the
+        session that made them."""
+        if not node.backend_node_id:
             return None
         try:
-            res = await self.tab.send(self._cdp.dom.resolve_node(
+            obj = await node.conn.send(self._cdp.dom.resolve_node(
                 backend_node_id=self._cdp.dom.BackendNodeId(node.backend_node_id),
             ))
         except Exception as e:  # noqa: BLE001
-            log.debug("resolve_node failed at idx=%d: %s", idx, e)
+            log.debug("resolve_node failed at idx=%d: %s", node.idx, e)
             return None
-        # nodriver returns a RemoteObject (or a (RemoteObject, exc) tuple).
-        obj = res[0] if isinstance(res, tuple) else res
-        return getattr(obj, "object_id", None)
+        return (node.conn, obj.object_id) if obj.object_id else None
 
-    async def _call_on(self, object_id: str, fn: str) -> Any:
-        """Runtime.callFunctionOn(fn, object_id) → plain Python value."""
-        res = await self.tab.send(self._cdp.runtime.call_function_on(
+    async def _call_on(self, handle: tuple[Any, str], fn: str, *args: Any) -> Any:
+        """Runtime.callFunctionOn(fn, handle, args) → plain Python value."""
+        conn, object_id = handle
+        res = await conn.send(self._cdp.runtime.call_function_on(
             function_declaration=fn, object_id=object_id, return_by_value=True,
+            arguments=[self._cdp.runtime.CallArgument(value=a) for a in args],
         ))
         obj = res[0] if isinstance(res, tuple) else res
         return getattr(obj, "value", None)
+
+    async def _focus(self, node: AxNode) -> None:
+        await node.conn.send(self._cdp.dom.focus(
+            backend_node_id=self._cdp.dom.BackendNodeId(node.backend_node_id)))
 
     @staticmethod
     def _context_gone(exc: Exception) -> bool:
@@ -478,6 +720,9 @@ class AriaDriver:
         if not node or not node.backend_node_id:
             return {"ok": False, "navigated": False,
                     "why": f"idx {idx} not in the current snapshot — re-snapshot"}
+        if why := await self.recheck(idx):
+            return {"ok": False, "navigated": False, "why": why}
+        node = self._index[idx]
         url_before = None
         with contextlib.suppress(Exception):
             url_before = await self.tab.evaluate("location.href")
@@ -518,9 +763,7 @@ class AriaDriver:
                 }""")
 
         try:
-            await self.tab.send(self._cdp.dom.focus(
-                backend_node_id=self._cdp.dom.BackendNodeId(node.backend_node_id),
-            ))
+            await self._focus(node)
             await self.tab.send(self._cdp.input_.dispatch_key_event(
                 type_="keyDown", key=key, code=key,
             ))
@@ -658,30 +901,26 @@ class AriaDriver:
         whatever happens to occupy that spot. Returns None if the element is
         not resolvable or has no box (display:none, detached).
         """
+        node = self._index.get(idx)
         object_id = await self._object_id(idx)
         if not object_id:
             return None
-        fn = """function() {
-            %s
-            const r = this.getBoundingClientRect();
-            if (!r.width && !r.height) return null;
-            return {x: r.x, y: r.y, w: r.width, h: r.height,
-                    cx: Math.round(r.x + r.width / 2),
-                    cy: Math.round(r.y + r.height / 2)};
-        }""" % ("this.scrollIntoView({block: 'center', inline: 'center'});"
-                if scroll_into_view else "")
-        try:
-            return await self._call_on(object_id, fn)
-        except Exception as e:  # noqa: BLE001
-            log.debug("rect failed at idx=%d: %s", idx, e)
+        if scroll_into_view:
+            with contextlib.suppress(Exception):
+                await self._call_on(object_id, "function() { this.scrollIntoView("
+                                    "{block: 'center', inline: 'center', behavior: 'instant'}); }")
+        box = await self._box(node.conn, node.backend_node_id)
+        if not box or not (box["w"] or box["h"]):
             return None
+        return {**box, "cx": round(box["x"] + box["w"] / 2), "cy": round(box["y"] + box["h"] / 2)}
 
     async def selector_for(self, idx: int) -> str | None:
         """Build a unique CSS selector for the element behind an ARIA index.
 
         Lets index-based discovery feed selector-based tools (`set_field`)
         without the caller hand-writing a selector and hoping it matches the
-        same element the snapshot showed them.
+        same element the snapshot showed them. None for an element inside a
+        shadow root or an iframe, which no selector reaches: see `set_value`.
         """
         object_id = await self._object_id(idx)
         if not object_id:
@@ -692,6 +931,19 @@ class AriaDriver:
         except Exception as e:  # noqa: BLE001
             log.debug("selector_for failed at idx=%d: %s", idx, e)
             return None
+
+    async def set_value(self, idx: int, value: Any, *, submit: bool = False) -> dict[str, Any]:
+        """`set_field` on the element itself, wherever it lives."""
+        from umbra.driver.utils import _SET_FIELD_JS, _json_result
+        object_id = await self._object_id(idx)
+        if not object_id:
+            return {"ok": False, "why": f"idx {idx} not in the current snapshot — re-snapshot"}
+        return _json_result(await self._call_on(object_id, "function(value, submit) {"
+            f"const res = ({_SET_FIELD_JS})(this, value);"
+            """const form = submit && res.ok && (this.form || this.closest('form'));
+            if (form) { form.requestSubmit(); res.submitted = true; }
+            return JSON.stringify(res);
+        }""", value, submit))
 
     async def describe_field(self, idx: int) -> dict[str, Any] | None:
         """Everything needed to FILL the element behind an ARIA index.
@@ -709,6 +961,7 @@ class AriaDriver:
         fn = "function() {" + _SELECTOR_JS + """
             const tag = this.tagName.toLowerCase();
             const out = {selector: selectorFor(this), tag: tag};
+            if (!out.selector) out.inside = window !== window.top ? 'iframe' : 'shadow';
             // A react-select renders as a nameless <input> inside a wrapper
             // that carries the identity (<div id="state">), so the AX tree
             // shows bare `combobox` and three of them on a page are
@@ -779,7 +1032,7 @@ class AriaDriver:
         surrounding name instead of guessing.
         """
         await self.snapshot()
-        target = text.lower().strip()
+        target = fold(text)
         scored: list[tuple[int, dict[str, Any]]] = []
         for n in self._index.values():
             if role_hint and n.role != role_hint:
@@ -787,7 +1040,7 @@ class AriaDriver:
             for hay in (n.name, n.value or ""):
                 if not hay:
                     continue
-                hl = hay.lower()
+                hl = fold(str(hay))
                 if target == hl:
                     score = 1000
                 elif target in hl:
@@ -834,9 +1087,7 @@ class AriaDriver:
         if not node or not node.backend_node_id:
             return False
         try:
-            await self.tab.send(self._cdp.dom.focus(
-                backend_node_id=self._cdp.dom.BackendNodeId(node.backend_node_id),
-            ))
+            await self._focus(node)
             if clear:
                 # Clearing an ALREADY-empty field is not a no-op on widgets
                 # that treat deletion as "remove the previous thing": a
@@ -900,6 +1151,8 @@ class AriaDriver:
             .flatMap(c => [...c.querySelectorAll('li,[class*="option"],[class*="item"]')])
             .filter(vis)
             .filter(el => !el.querySelector('li'));
+        const fold = s => s.normalize('NFKC').replace(/\\p{Cf}/gu, '')
+            .replace(/\\s+/g, ' ').trim().toLowerCase();
         // "No results found" is the widget's empty state, not a choice.
         const EMPTY = /^(no |nenhum|sem )(results?|options?|matches|data)/i;
         const items = (byRole.length ? byRole : byList)
@@ -984,9 +1237,7 @@ class AriaDriver:
         # combobox libraries all bind. A plain click lands on the inner input
         # and often leaves the menu shut, which is why listing came back empty.
         with contextlib.suppress(Exception):
-            await self.tab.send(self._cdp.dom.focus(
-                backend_node_id=self._cdp.dom.BackendNodeId(node.backend_node_id),
-            ))
+            await self._focus(node)
             for kind in ("keyDown", "keyUp"):
                 await self.tab.send(self._cdp.input_.dispatch_key_event(
                     type_=kind, key="ArrowDown", code="ArrowDown",
@@ -1088,11 +1339,11 @@ class AriaDriver:
         want = json.dumps(value)
         picked = await self.tab.evaluate("""(() => {
             %s
-            const want = %s.trim().toLowerCase();
+            const want = fold(%s);
             const txt = o => (o.textContent || '').trim();
-            const hit = items.find(o => txt(o).toLowerCase() === want)
-                     || items.find(o => txt(o).toLowerCase().startsWith(want))
-                     || items.find(o => txt(o).toLowerCase().includes(want));
+            const hit = items.find(o => fold(txt(o)) === want)
+                     || items.find(o => fold(txt(o)).startsWith(want))
+                     || items.find(o => fold(txt(o)).includes(want));
             if (!hit) return null;
             const label = txt(hit);
             // Widgets bind to different events: a plain .click() misses the
@@ -1121,7 +1372,7 @@ class AriaDriver:
         match; fuzzy=False requires exact name match.
         """
         await self.snapshot()
-        target = text.lower().strip() if fuzzy else text.strip()
+        target = fold(text)
         exact: list[int] = []
         best_idx, best_score = None, 0
         for n in self._index.values():
@@ -1130,7 +1381,7 @@ class AriaDriver:
             for hay in (n.name, n.value or ""):
                 if not hay:
                     continue
-                hl = hay.lower() if fuzzy else hay
+                hl = fold(str(hay))
                 if (target == hl) if fuzzy else (hay == text):
                     exact.append(n.idx)
                     break

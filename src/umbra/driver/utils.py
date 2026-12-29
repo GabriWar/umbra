@@ -151,7 +151,7 @@ async def select_option(tab: Any, selector: str, value: str) -> bool:
 
 _SET_FIELD_JS = r"""
 (function(sel, raw) {
-  const el = document.querySelector(sel);
+  const el = typeof sel === 'string' ? document.querySelector(sel) : sel;
   if (!el) return {ok: false, why: 'no element matches selector'};
 
   // React/Vue/Angular track the previous value on the DOM node and swallow

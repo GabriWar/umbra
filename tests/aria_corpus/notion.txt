@@ -1,0 +1,15 @@
+[0] treeitem "Close Roadmap" [expanded]
+[1] button "Close"
+[2] link "Roadmap"
+[3] treeitem "Open Q1 goals" [collapsed]
+[4] button "Open"
+[5] link "Q1 goals"
+[6] textbox (value: "Roadmap")
+[7] textbox (value: "First paragraph with a link")
+[8] link "a link"
+[9] checkbox "To-do" [checked=true]
+[10] textbox (value: "Ship it")
+[11] textbox "Empty block"
+[12] button "Status"
+[13] option "Text"
+[14] option "Heading 1"

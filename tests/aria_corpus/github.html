@@ -1,0 +1,13 @@
+<!doctype html><title>Issues</title>
+<!-- turbo-frame custom elements, ActionList menus, <details> dropdowns, relative-time -->
+<header><a href="/" aria-label="Homepage"></a><button aria-label="Search or jump to…" aria-haspopup="dialog">Type / to search</button></header>
+<nav aria-label="Repository"><ul><li><a href="#code">Code</a></li><li><a href="#issues" aria-current="page">Issues <span title="12">12</span></a></li></ul></nav>
+<turbo-frame id="repo-content-turbo-frame"><main>
+<details><summary>Label</summary><details-menu role="menu"><a role="menuitemcheckbox" aria-checked="true" href="#bug">bug</a></details-menu></details>
+<details open><summary role="button">Sort</summary><div role="menu"><button role="menuitemradio" aria-checked="true">Newest</button><button role="menuitemradio" aria-checked="false">Oldest</button></div></details>
+<div role="group" aria-label="Issues"><div class="js-issue-row"><a href="/i/1">Crash on start</a><span>#1 opened by ana</span><a href="/i/1#c" aria-label="2 comments">2</a></div>
+<div class="js-issue-row"><a href="/i/2">Docs typo</a><span>#2 opened by bo</span><a href="/i/2#c" aria-label="1 comment">1</a></div></div>
+<div class="js-file"><include-fragment></include-fragment><button aria-expanded="true" aria-label="Toggle diff contents"></button><label><input type="checkbox" class="js-reviewed-checkbox"> Viewed</label></div>
+<tab-container><div role="tablist"><button role="tab" aria-selected="true">Write</button><button role="tab" aria-selected="false">Preview</button></div>
+<div role="tabpanel"><textarea aria-label="Comment body" placeholder="Leave a comment"></textarea></div></tab-container>
+<button type="submit" disabled>Submit new issue</button></main></turbo-frame>

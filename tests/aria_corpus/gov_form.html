@@ -1,0 +1,11 @@
+<!doctype html><html lang="ar" dir="rtl"><title>طلب</title>
+<!-- table layout, fieldset/legend groups, bilingual and right-to-left labels, error summary -->
+<div role="alert" tabindex="-1"><h2>There is a problem</h2><a href="#dob-day">Enter your date of birth</a></div>
+<form><table><tr><td><label for="n">&#x200f;الاسم الكامل</label></td><td><input id="n" required></td></tr>
+<tr><td><label for="id">Número do CPF</label></td><td><input id="id" inputmode="numeric" pattern="\d{11}" aria-invalid="true"></td></tr></table>
+<fieldset><legend>Date of birth</legend><label>Day<input id="dob-day" size="2"></label><label>Month<input size="2"></label><label>Year<input size="4"></label></fieldset>
+<fieldset><legend>هل أنت مقيم؟</legend><label><input type="radio" name="res" value="y">نعم</label><label><input type="radio" name="res" value="n" checked>لا</label></fieldset>
+<label>Província<select name="prov"><option value="">—</option><option>São Paulo</option><option>Ceará</option></select></label>
+<label>Appointment<input type="datetime-local"></label><label>Attach proof<input type="file"></label>
+<details><summary>Help with this question</summary>Text</details>
+<button>&#x2067;إرسال&#x2069;</button></form></html>
