@@ -99,6 +99,15 @@ PLACES = {
     "meta": lambda s: entry("http://a/1", body=f'<meta name="csrf-token" content="{s}">'),
     "script": lambda s: entry("http://a/1", body=f"<script>window.cfg = {{apiKey: '{s}', debug: true}}</script>"),
     "script json": lambda s: entry("http://a/1", body=f'<script>x({{"sessionToken":"{s}"}})</script>'),
+    "relative location": lambda s: entry("http://a/1", resp_headers=[("Location", f"/cb?state=1&token={s}")]),
+    "link header": lambda s: entry("http://a/1", resp_headers=[("Link", f'<https://b/x?token={s}>; rel="next"')]),
+    "link in page": lambda s: entry("http://a/1", body=f'<a href="/reset?u=1&amp;reset_token={s}">reset</a>'),
+    "name/value pair": lambda s: entry("http://a/1", "POST", json.dumps({"fields": [{"name": "password", "value": s}]})),
+    "json in json": lambda s: entry("http://a/1", "POST", json.dumps({"body": json.dumps({"password": s})})),
+    "json in form": lambda s: entry("http://a/1", "POST", "v=1&data=" + quote(json.dumps({"password": s}))),
+    "url in query": lambda s: entry("http://a/1?next=" + quote(f"https://b/?token={s}", safe="")),
+    "escaped json in script": lambda s: entry("http://a/1", body=f'<script>x("{{\\"apiKey\\":\\"{s}\\"}}")</script>'),
+    "xml": lambda s: entry("http://a/1", "POST", f"<Envelope><wsse:Password>{s}</wsse:Password></Envelope>"),
     "base64 body": lambda s: entry("http://a/1", body=base64.b64encode(json.dumps({"token": s}).encode()).decode(), encoding="base64"),
 }
 
@@ -106,8 +115,10 @@ PLACES = {
 @given(place=st.sampled_from(sorted(PLACES)), value=secret)
 def test_a_secret_is_gone_from_everywhere(place, value):
     # It also comes back under a harmless name, in a path and in a script.
-    echo = entry(f"http://a/u/{value}/x", body=json.dumps({"note": f"hi {value}"}))
-    clean, _ = har.sanitize(log(PLACES[place](value), echo))
+    note = json.dumps({"note": f"hi {value}"})
+    echo = entry(f"http://a/u/{value}/x", body=note)
+    encoded = entry("http://a/2", body=base64.b64encode(note.encode()).decode(), encoding="base64")
+    clean, _ = har.sanitize(log(PLACES[place](value), echo, encoded))
     text = json.dumps(clean)
     decoded = "".join(har._body_text(e["response"]["content"]) for e in clean["log"]["entries"])
     assert value not in text and value not in decoded
@@ -132,9 +143,11 @@ def test_ordinary_data_survives():
 
 
 def test_redact_and_binary_report():
-    data = log(entry("http://a/1", body="for Ana Souza"), entry("http://a/2", body="//4A", encoding="base64"))
+    data = log(entry("http://a/1", body=base64.b64encode(b"for Ana Souza").decode(), encoding="base64",
+                     resp_headers=[("Content-Length", "13")]), entry("http://a/2", body="//4A", encoding="base64"))
     clean, report = har.sanitize(data, redact=["Ana S\\w+"])
     assert clean["log"]["entries"][0]["response"]["content"]["text"] == "for REDACTED"
+    assert clean["log"]["entries"][0]["response"]["headers"] == []
     assert clean["log"]["entries"][1]["response"]["content"]["text"] == "//4A"
     assert report["binary_bodies_unchecked"] == 1
 
@@ -148,6 +161,7 @@ def test_a_sanitized_har_still_answers_a_new_session(old, new):
 
 
 @pytest.mark.parametrize("body", [
+    "a=" * 100_000, "[" * 200_000, "?a=" * 100_000, "<a>" * 100_000, 'a\\"' * 100_000,
     "a" * 400_000, "a='" * 130_000, "<input " * 60_000, "1 " * 200_000, "a.b@" * 100_000,
     'name="x"\r\n' * 40_000, "var a={b:'c'};" * 30_000], ids=lambda b: b[:8].strip())
 def test_large_bodies_are_cleaned_in_reasonable_time(body):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import json
 import re
@@ -230,11 +231,12 @@ class _Scrubber:
 
     def __init__(self) -> None:
         self.seen: set[str] = set()
+        self._depth = 0
 
     def value(self, name: str, value: str) -> str:
         if not _is_secret_name(name) or not value:
-            return _scrub_text(value)
-        self.seen.add(value)
+            return self.body(value)
+        self.seen.update((value, unquote(value)))
         return MARK
 
     def pairs(self, query: str) -> str:
@@ -256,45 +258,71 @@ class _Scrubber:
 
     def tree(self, node: Any, secret: bool = False) -> Any:
         if isinstance(node, dict):
-            return {k: self.tree(v, secret or _is_secret_name(k)) for k, v in node.items()}
+            # {"name": "password", "value": "…"}
+            named = any(isinstance(node.get(k), str) and _is_secret_name(node[k])
+                        for k in ("name", "key", "id", "field"))
+            return {_scrub_text(k): self.tree(v, secret or _is_secret_name(k)
+                                              or (named and k in ("value", "values", "content")))
+                    for k, v in node.items()}
         if isinstance(node, list):
             return [self.tree(v, secret) for v in node]
         if isinstance(node, str):
             if secret and node:
                 self.seen.add(node)
                 return MARK
-            return _scrub_text(node)
+            return self.body(node)
         if secret and isinstance(node, (int, float)) and not isinstance(node, bool):
             self.seen.add(str(node))
             return 0
         return node
 
     def body(self, text: str) -> str:
-        with_json = text.lstrip()[:1] in ("{", "[")
-        if with_json:
-            try:
-                doc = json.loads(text)
-            except ValueError:
-                pass
-            else:
-                clean = self.tree(doc)
-                return text if clean == doc else json.dumps(clean, ensure_ascii=False)
-        if re.fullmatch(r"[\w.\[\]%+-]+=[^\s<>]*", text):
-            return self.pairs(text)
+        """Any text, however nested: JSON in a form field in a JSON string …"""
+        if self._depth > 8:
+            return self._names(text)
+        self._depth += 1
+        try:
+            if text.lstrip()[:1] in ("{", "["):
+                with contextlib.suppress(ValueError, RecursionError):
+                    doc = json.loads(text)
+                    clean = self.tree(doc)
+                    return text if clean == doc else json.dumps(clean, ensure_ascii=False)
+            if re.fullmatch(r"[\w.\[\]%+-]+=[^\s<>]*", text):
+                return self.pairs(text)
+            return self._names(text)
+        finally:
+            self._depth -= 1
 
+    def _names(self, text: str) -> str:
+        """Secrets inside scripts, markup, links and multipart forms."""
         def named(m: re.Match[str]) -> str:
-            return m["head"] + self.value(m["name"], m["value"]) + m["tail"]
+            if not _is_secret_name(m["name"]) or m["value"] in ("", MARK):
+                return m[0]
+            self.seen.update((m["value"], unquote(m["value"])))
+            return m["head"] + MARK + m["tail"]
 
-        # Secrets inside scripts, hidden inputs and multipart forms. Every repeat
-        # is bounded: bodies can hold megabytes without a single space.
-        for pattern in (
-            r"""(?P<head>(?<![\w-])(?P<name>[\w-]{1,64})["']?\s{0,9}[:=]\s{0,9}(?P<q>["']))(?P<value>(?:(?!(?P=q))[^\\\n]|\\.){0,4096})(?P<tail>(?P=q))""",
-            r"""(?P<head><(?:input|meta)\b[^>]{0,500}?\bname=["']?(?P<name>[\w.\[\]-]+)["']?[^>]{0,500}?\b(?:value|content)=(?P<q>["']))(?P<value>.{0,4096}?)(?P<tail>(?P=q))""",
-            r"""(?P<head><(?:input|meta)\b[^>]{0,500}?\b(?:value|content)=(?P<q>["']))(?P<value>[^"'>]{0,4096})(?P<tail>(?P=q)[^>]{0,500}?\bname=["']?(?P<name>[\w.\[\]-]+))""",
-            r"""(?P<head>name="(?P<name>[^"]+)"\r?\n(?:[^\r\n]{1,500}\r?\n){0,8}\r?\n)(?P<value>.{0,4096}?)(?P<tail>\r?\n--)""",
-        ):
-            text = re.sub(pattern, named, text, flags=re.S if "name=\"(?P" in pattern else 0)
+        if re.search("[=:>]", text):
+            for pattern in _NAMED:
+                text = pattern.sub(named, text)
         return _scrub_text(text)
+
+
+# Every repeat is bounded: bodies can hold megabytes without a single space.
+_NAMED = [re.compile(p, re.S) for p in (
+    # key: 'value', "key":"value", key="value"
+    r"""(?P<head>(?<![\w-])(?P<name>[\w-]{1,64})["']?\s{0,9}[:=]\s{0,9}(?P<q>["']))(?P<value>(?:(?!(?P=q))[^\\\n]|\\.){0,4096})(?P<tail>(?P=q))""",
+    # the same inside a string: {\"key\":\"value\"}
+    r"""(?P<head>(?<![\w-])(?P<name>[\w-]{1,64})\\{1,7}["']\s{0,9}:\s{0,9}\\{1,7}["'])(?P<value>[^\\"'\n]{1,4096})(?P<tail>)""",
+    # ?key=value&key=value
+    r"""(?P<head>(?:[?&;\#]|\\u0026)\s?(?P<name>[\w.\[\]%-]{1,64})=)(?P<value>[^&;\s"'<>\#\\]{1,4096})(?P<tail>)""",
+    # <key>value</key>
+    r"""(?P<head><(?P<name>[\w:.-]{1,64})>)(?P<value>[^<]{1,4096})(?P<tail></)""",
+    # <input name=key value="…">, <meta name=key content="…">, either order
+    r"""(?P<head><(?:input|meta)\b[^>]{0,500}?\bname=["']?(?P<name>[\w.\[\]-]+)["']?[^>]{0,500}?\b(?:value|content)=(?P<q>["']))(?P<value>.{0,4096}?)(?P<tail>(?P=q))""",
+    r"""(?P<head><(?:input|meta)\b[^>]{0,500}?\b(?:value|content)=(?P<q>["']))(?P<value>[^"'>]{0,4096})(?P<tail>(?P=q)[^>]{0,500}?\bname=["']?(?P<name>[\w.\[\]-]+))""",
+    # multipart
+    r"""(?P<head>name="(?P<name>[^"]{1,200})"\r?\n(?:[^\r\n]{1,500}\r?\n){0,8}\r?\n)(?P<value>.{0,4096}?)(?P<tail>\r?\n--)""",
+)]
 
 
 def scrub_url(url: str) -> str:
@@ -327,7 +355,7 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
                 else:
                     scrub.seen.add(value.partition(" ")[2] or value)
                 continue
-            value = scrub.url(value) if "://" in value[:12] else scrub.value(h["name"], value)
+            value = scrub.url(value) if "://" in value[:12] and " " not in value else scrub.value(h["name"], value)
             kept.append({**h, "value": value})
         return kept
 
@@ -354,9 +382,8 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
             text = _body_text(content)
             if text is None:
                 binary += 1
-            elif (clean := scrub.body(text)) != text:
-                _put_text(content, clean)
-                resp["headers"] = [h for h in resp["headers"] if h["name"].lower() != "content-length"]
+            elif (clean := scrub.body(text)) != text or content.get("encoding"):
+                _put_text(content, clean)  # as plain text, so that the sweep below sees it too
 
     # Longest first, or a short secret inside a long one would split it.
     # Under 6 characters it would hit ordinary text ("1", "true").
@@ -365,8 +392,8 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
 
     def sweep(node: Any) -> Any:
         if isinstance(node, dict):
-            return {k: v if k == "text" and node.get("encoding") == "base64" else sweep(v)
-                    for k, v in node.items()}
+            return {k: sweep(v) for k, v in node.items() if k != "encoding"} | (
+                {"text": node["text"], "encoding": "base64"} if node.get("encoding") == "base64" else {})
         if isinstance(node, list):
             return [sweep(v) for v in node]
         if isinstance(node, str):
@@ -377,5 +404,11 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
         return node
 
     out = sweep(out)
+    for old, new in zip(har.get("log", {}).get("entries", []), out.get("log", {}).get("entries", [])):
+        before, resp = (old.get("response") or {}).get("content") or {}, new.get("response") or {}
+        content = resp.get("content") or {}
+        if content.get("text") and not content.get("encoding") and content["text"] != _body_text(before):
+            _put_text(content, content["text"])
+            resp["headers"] = [h for h in resp["headers"] if h["name"].lower() != "content-length"]
     out.setdefault("log", {})["_sanitized"] = True
     return out, {"values_removed": len(scrub.seen), "binary_bodies_unchecked": binary}
