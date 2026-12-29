@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import itertools
 import json
 import re
 import time
@@ -412,11 +413,15 @@ def test_url_credentials_leave_with_the_user_name():
     assert "-77" not in json.dumps(clean) and "pw-secret" not in json.dumps(clean)
 
 
-@pytest.mark.parametrize("login", ["bob:pw#TAIL-77", "bob:pw?x=TAIL-77", "tok-TAIL-77", "bob:pw@TAIL-77", "bob:pw@x@TAIL-77", "tok@TAIL-77"])
-@pytest.mark.parametrize("redact", [None, ["site"], ["pw"], ["tok"]])
-def test_url_logins_with_odd_passwords(login, redact):
-    clean, _ = har.sanitize(log(entry("http://a/1", body=f"<p>http://{login}@site/x</p>")), redact=redact)
-    assert "TAIL-77" not in json.dumps(clean)
+@pytest.mark.parametrize("redact", [None, ["site"], ["pw"], ["ana"]])
+def test_url_logins_are_removed_whole(redact):
+    # Every order of the characters that could be taken for the end of a login.
+    for user in ("ana", "ana@corp", "ana@corp.example", "a" * 100 + "@corp.example", ""):
+        for odd in itertools.product(["", "@", ":", "?", "#", "&x="], repeat=2):
+            login = f"{user}:pw{odd[0]}x{odd[1]}TAIL-77"
+            for text in (f"<p>http://{login}@site/x</p>", f"<p>http://{login.replace(':', '', 1)}@site/x</p>"):
+                clean, _ = har.sanitize(log(entry("http://a/1", body=text)), redact=redact)
+                assert "TAIL-77" not in json.dumps(clean), login
 
 
 @given(place=st.sampled_from(sorted(PLACES)), value=secret, named_first=st.booleans(), data=st.data())
