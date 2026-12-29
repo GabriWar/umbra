@@ -22,6 +22,8 @@ Actions:
     tee         pass through unchanged but capture into per-rule buffer (spy mode);
                   forces response-stage interception so body is captured
     redirect    fulfill with status (default 302) + Location header to `new_url`
+    handler     a JS function decides per request (see umbra.driver.sandbox); its
+                answer is one of the actions above, or null to fall through
 
 Per-rule extras:
     delay_ms    asyncio.sleep before action — latency injection / chaos test
@@ -44,6 +46,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from umbra.driver.sandbox import HandlerError, HandlerSandbox
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # Rule
@@ -52,7 +56,7 @@ from typing import Any
 @dataclass
 class Rule:
     id: str
-    action: str  # block | fulfill | continue | modify | tee | redirect
+    action: str  # block | fulfill | continue | modify | tee | redirect | handler
     # Match DSL
     url_pattern: str | None = None
     url_regex: str | None = None
@@ -74,6 +78,10 @@ class Rule:
     new_post_data: str | None = None
     # Action params (modify — response rewrite)
     body_replace: list[list[str]] | None = None
+    # Action params (handler)
+    js: str | None = None
+    on: str = "request"  # request | response | both
+    timeout_ms: int = 5000
     # Misc
     delay_ms: int = 0
     times: int | None = None
@@ -82,6 +90,7 @@ class Rule:
     enabled: bool = True
     # Runtime
     hits: int = 0
+    last_error: str | None = None
     captures: list[dict[str, Any]] = field(default_factory=list)
     _re_url: re.Pattern[str] | None = field(default=None, repr=False)
     _re_headers: dict[str, re.Pattern[str]] | None = field(default=None, repr=False)
@@ -97,20 +106,23 @@ class Rule:
             self._re_body = [(re.compile(p), r) for p, r in self.body_replace]
 
     @property
-    def primary_stage(self) -> str:
-        """Which Fetch stage the rule's action runs on."""
+    def stages(self) -> set[str]:
+        """Which Fetch stages the rule's action runs on."""
+        if self.action == "handler":
+            return {"request": {"Request"}, "response": {"Response"},
+                    "both": {"Request", "Response"}}[self.on]
         if self.action in ("modify", "tee"):
-            return "Response"
+            return {"Response"}
         if self.status_min is not None or self.status_max is not None:
-            return "Response"
-        return "Request"
+            return {"Response"}
+        return {"Request"}
 
     @property
     def needs_response_stage(self) -> bool:
         """True if engine must enable Response-stage interception for this rule.
         capture > 0 forces response-stage even for request-stage actions so we
         can read the body after the request resolves."""
-        return self.primary_stage == "Response" or self.capture > 0
+        return "Response" in self.stages or self.capture > 0
 
     def matches_request(self, url: str, method: str, rtype: str, headers: dict[str, str]) -> bool:
         if not self.enabled:
@@ -162,6 +174,10 @@ class Rule:
             out[k] = v
         if self.action == "block" and self.error_reason != "BlockedByClient":
             out["error_reason"] = self.error_reason
+        if self.action == "handler":
+            out.update(js=self.js, on=self.on)
+        if self.last_error:
+            out["last_error"] = self.last_error
         if self.captures:
             out["captures_held"] = len(self.captures)
         return out
@@ -196,6 +212,7 @@ class RouteEngine:
         # Tracks request_id → rule_id for rules that need cross-stage data
         # (e.g., capture > 0 on a request-stage action — body comes at response).
         self._request_owners: dict[str, str] = {}
+        self.sandbox = HandlerSandbox(tab)  # opened by the first route_handler
         # Handler installed flag
         self._handler_installed = False
 
@@ -356,13 +373,21 @@ class RouteEngine:
         # ── select first matching rule (primary-stage match) ─────────
         wanted_stage = "Response" if is_response else "Request"
         chosen: Rule | None = None
-        for rule in self.rules:
-            if rule.primary_stage != wanted_stage:
+        read_body: tuple[str, bool] | None = None
+        for rule in list(self.rules):
+            if wanted_stage not in rule.stages:
                 continue
             if not rule.matches_request(url, method, rtype, headers):
                 continue
             if is_response and not rule.matches_response(status):
                 continue
+            if rule.action == "handler":
+                if is_response and read_body is None:
+                    read_body = await _try_get_body(tab, rid)
+                rule.hits += 1
+                rule = await self._ask_handler(rule, event, rtype, headers, status, read_body)
+                if rule is None:
+                    continue
             chosen = rule
             break
 
@@ -371,8 +396,8 @@ class RouteEngine:
             await self._capture_response_for_har(rid, event)
 
         # ── per-rule capture (also pre-dispatch for body fidelity) ───
-        captured_body: tuple[str, bool] | None = None
-        if chosen and chosen.capture and is_response:
+        captured_body = read_body
+        if chosen and chosen.capture and is_response and captured_body is None:
             captured_body = await _try_get_body(tab, rid)
 
         # ── dispatch ─────────────────────────────────────────────────
@@ -421,6 +446,36 @@ class RouteEngine:
 
         # ── default: pass through ────────────────────────────────────
         await self._passthrough(event, is_response)
+
+    async def _ask_handler(self, rule: Rule, event: Any, rtype: str, headers: dict[str, str],
+                           status: int, body: tuple[str, bool] | None) -> Rule | None:
+        """Run a handler rule → a one-off rule with its decision. None (also when
+        it fails) means the request goes on to the next rule."""
+        request = {"url": event.request.url, "method": event.request.method,
+                   "headers": headers, "resource_type": rtype, "body": _post_text(event.request)}
+        response = None
+        if status:
+            text, is_b64 = body or ("", False)
+            if is_b64:
+                with contextlib.suppress(UnicodeDecodeError):
+                    text, is_b64 = base64.b64decode(text).decode(), False
+            response = {"status": status, "headers": {
+                h.name.lower(): h.value for h in event.response_headers or []},
+                ("body_b64" if is_b64 else "body"): text}
+        try:
+            decision = await self.sandbox.call(rule.id, request, response, rule.timeout_ms)
+            if decision is None:
+                return None
+            allowed = _HANDLER_ACTIONS["Response" if status else "Request"]
+            if decision.get("action") not in allowed:
+                raise HandlerError(f"action must be one of {', '.join(allowed)}, "
+                                   f"got {decision.get('action')!r}")
+            if unknown := decision.keys() - _HANDLER_KEYS:
+                raise HandlerError(f"unknown keys {', '.join(sorted(unknown))}")
+            return Rule(id=rule.id, **decision)
+        except Exception as e:  # noqa: BLE001 — a broken handler must not hang the page
+            rule.last_error = str(e)
+            return None
 
     async def _passthrough(self, event: Any, is_response: bool) -> None:
         import nodriver as uc
@@ -610,6 +665,11 @@ class RouteEngine:
 # helpers
 # ─────────────────────────────────────────────────────────────────────────
 
+_HANDLER_ACTIONS = {"Request": ("block", "fulfill", "continue", "redirect"),
+                    "Response": ("block", "fulfill", "continue", "modify", "redirect")}
+_HANDLER_KEYS = {"action", "status", "headers", "body", "body_b64", "new_url", "new_method",
+                 "new_post_data", "body_replace", "error_reason", "delay_ms"}
+
 _ERROR_REASON_ALIASES = {
     "blocked": "BlockedByClient",
     "blockedbyclient": "BlockedByClient",
@@ -646,6 +706,13 @@ def _mime_from_headers(headers: list[dict[str, str]]) -> str:
         if h.get("name", "").lower() == "content-type":
             return h.get("value", "").split(";")[0].strip()
     return ""
+
+
+def _post_text(req: Any) -> str | None:
+    parts = [e.bytes_ for e in getattr(req, "post_data_entries", None) or [] if e.bytes_]
+    if parts:
+        return b"".join(base64.b64decode(p) for p in parts).decode("utf-8", errors="replace")
+    return getattr(req, "post_data", None)
 
 
 def _build_har_request(req: Any, headers: dict[str, str]) -> dict[str, Any]:

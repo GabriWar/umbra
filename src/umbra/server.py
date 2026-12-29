@@ -897,6 +897,8 @@ async def close(tab_id: str) -> dict[str, Any]:
     entry = _state["tabs"].pop(tab_id, None)
     if entry and entry["tab"]:
         await entry["driver"].close_frames()
+        if eng := _state.get("routes", {}).pop(tab_id, None):
+            await eng.sandbox.close()
         await entry["tab"].close()
     # Chrome exits with its last tab — drop the now-dead browser from the
     # registry so the next spawn launches a fresh one instead of reusing a
@@ -2203,6 +2205,64 @@ async def route_add(
 
 
 @mcp.tool()
+async def route_handler(
+    tab_id: str,
+    js: str,
+    *,
+    url_pattern: str | None = None,
+    url_regex: str | None = None,
+    method: str | None = None,
+    resource_type: str | None = None,
+    on: Literal["request", "response", "both"] = "request",
+    times: int | None = None,
+    priority: int = 0,
+    timeout_ms: int = 5000,
+    rule_id: str | None = None,
+) -> dict[str, Any]:
+    """Let a JS function decide what happens to each matching request, for what
+    `route_add` can't express: "only if the body contains X", "use a token from an
+    earlier response". Costs a few ms per match; use `route_add` when a fixed rule will do.
+
+    `js` is a function `(request, response, state) => decision` (async allowed):
+      request   {url, method, headers, resource_type, body}
+      response  null at the request stage, else {status, headers (lower-case names),
+                body} (body_b64 instead of body when it is not text)
+      state     an object kept between calls of this handler
+    `on`: when to call it. 'both' calls it twice per request.
+
+    Return null to leave the request to the next rule, or {action, ...} with
+    route_add's parameters for that action:
+      block (error_reason) | fulfill (status, headers, body|body_b64) | redirect (new_url)
+      continue (new_url, new_method, new_post_data, headers)
+      modify   response only (status, headers, body|body_replace)
+    plus delay_ms. It runs in a page of its own: no DOM, no network, no cookies.
+    When it throws, times out or returns something invalid, the request goes on
+    untouched and route_list shows `last_error`.
+
+    Ex: route_handler('t0', "r => r.body?.includes('\"dryRun\":true')
+          ? {action:'fulfill', body:'{\"ok\":true}'} : null", url_pattern='/graphql', method='POST')
+    Ex: route_handler('t0', '''(req, res, state) => {
+          if (res) { if (req.url.endsWith('/login')) state.token = JSON.parse(res.body).token; return null; }
+          return state.token ? {action:'continue', headers:{authorization:'Bearer '+state.token}} : null;
+        }''', url_pattern='/api/', on='both')
+    → {"installed":{...},"active_routes":N}"""
+    from umbra.driver.sandbox import HandlerError
+    eng = _get_route(tab_id)
+    rule = eng.new_rule(
+        id=rule_id, action="handler", js=js, on=on, timeout_ms=timeout_ms,
+        url_pattern=url_pattern, url_regex=url_regex, method=method,
+        resource_type=resource_type, times=times, priority=priority, enabled=False)
+    try:
+        await eng.sandbox.define(rule.id, js)
+    except HandlerError as e:
+        eng.remove(rule.id)
+        raise ToolError(f"handler not installed: {e}") from e
+    rule.enabled = True
+    await eng.ensure_wired()
+    return _compact({"installed": rule.to_dict(), "active_routes": len(eng.rules)})
+
+
+@mcp.tool()
 async def route_add_many(tab_id: str, rules: list[dict[str, Any]]) -> dict[str, Any]:
     """Bulk-install rules in one round-trip. Each item is a dict matching `route_add` kwargs
     (must contain at least `action`). Returns list of installed rule ids.
@@ -2298,10 +2358,13 @@ async def route_remove(tab_id: str, rule_id: str | None = None,
     eng = _get_route(tab_id)
     if all:
         n = eng.clear()
+        await eng.sandbox.close()
         return _compact({"cleared": n, "active_routes": 0})
     if not rule_id:
         raise ValueError("pass rule_id or all=True")
     ok = eng.remove(rule_id)
+    if not any(r.action == "handler" for r in eng.rules):
+        await eng.sandbox.close()
     return _compact({"removed": rule_id if ok else None,
                       "missing": None if ok else rule_id,
                       "active_routes": len(eng.rules)})
