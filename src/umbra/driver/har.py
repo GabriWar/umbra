@@ -1,0 +1,381 @@
+"""HAR replay matching, editing and sanitizing. Pure data in, data out."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+
+# ───────────────────────────── JSON paths ─────────────────────────────
+
+_MISSING = object()
+
+
+def _steps(path: str) -> list[str]:
+    """'$.items[0].id' and 'items.0.id' → ['items', '0', 'id']"""
+    return [p for p in re.split(r"[.\[\]]+", path.removeprefix("$")) if p]
+
+
+def json_get(data: Any, path: str) -> Any:
+    for step in _steps(path):
+        if isinstance(data, dict) and step in data:
+            data = data[step]
+        elif isinstance(data, list) and step.isdigit() and int(step) < len(data):
+            data = data[int(step)]
+        else:
+            return _MISSING
+    return data
+
+
+def json_set(data: Any, path: str, value: Any) -> None:
+    *parents, last = _steps(path)
+    for step in parents:
+        data = data[int(step)] if isinstance(data, list) else data[step]
+    if isinstance(data, list):
+        data[int(last)] = value
+    else:
+        data[last] = value
+
+
+# ─────────────────────────────── replay ───────────────────────────────
+
+_RULE_KEYS = {"entry", "url_regex", "post_json", "header_match",
+              "status", "headers", "body_replace", "set_json"}
+
+
+@dataclass
+class Entry:
+    data: dict[str, Any]
+    sanitized: bool
+    loose: bool
+    url_regex: re.Pattern[str] | None = None
+    post_json: dict[str, Any] | None = None
+    header_match: dict[str, re.Pattern[str]] = field(default_factory=dict)
+
+    @property
+    def request(self) -> dict[str, Any]:
+        return self.data["request"]
+
+
+def load(data: dict[str, Any], *, loose: bool = False,
+         rules: list[dict[str, Any]] | None = None) -> list[Entry]:
+    log = data.get("log", {})
+    entries = [Entry(copy.deepcopy(e), bool(log.get("_sanitized")), loose)
+               for e in log.get("entries", []) if e.get("request", {}).get("url")]
+    for rule in rules or []:
+        if unknown := rule.keys() - _RULE_KEYS:
+            raise ValueError(f"unknown rule keys {sorted(unknown)}; use {sorted(_RULE_KEYS)}")
+        which = rule.get("entry")
+        if isinstance(which, int):
+            picked = entries[which:which + 1] if which >= 0 else []
+        else:
+            picked = [e for e in entries if which and which in e.request["url"]]
+        if not picked:
+            raise ValueError(f"rule entry {which!r} matches nothing: pass an index "
+                             f"(0..{len(entries) - 1}) or part of a recorded URL")
+        for entry in picked:
+            if rule.get("url_regex"):
+                entry.url_regex = re.compile(rule["url_regex"])
+            if "post_json" in rule:
+                entry.post_json = rule["post_json"]
+            entry.header_match = {k.lower(): re.compile(v)
+                                  for k, v in (rule.get("header_match") or {}).items()}
+            _edit(entry.data["response"], rule)
+    return entries
+
+
+def _edit(response: dict[str, Any], rule: dict[str, Any]) -> None:
+    if rule.get("status") is not None:
+        response["status"] = rule["status"]
+    headers = response.get("headers") or []
+    if rule.get("headers"):
+        new = {k.lower() for k in rule["headers"]}
+        headers = [h for h in headers if h["name"].lower() not in new]
+        headers += [{"name": k, "value": v} for k, v in rule["headers"].items()]
+    if rule.get("body_replace") or rule.get("set_json"):
+        text = _body_text(response.get("content") or {})
+        if text is None:
+            raise ValueError("can't edit a binary response body")
+        for pattern, repl in rule.get("body_replace") or []:
+            text = re.sub(pattern, repl, text)
+        if rule.get("set_json"):
+            doc = json.loads(text)
+            for path, value in rule["set_json"].items():
+                try:
+                    json_set(doc, path, value)
+                except (KeyError, IndexError, TypeError, ValueError) as e:
+                    raise ValueError(f"set_json: no {path!r} in the recorded body") from e
+            text = json.dumps(doc, ensure_ascii=False)
+        _put_text(response["content"], text)
+        headers = [h for h in headers if h["name"].lower() not in ("content-length", "content-encoding")]
+    response["headers"] = headers
+
+
+def _body_text(content: dict[str, Any]) -> str | None:
+    """The body as text; None when it is binary."""
+    text = content.get("text") or ""
+    if content.get("encoding") != "base64":
+        return text
+    try:
+        return base64.b64decode(text).decode()
+    except ValueError:
+        return None
+
+
+def _put_text(content: dict[str, Any], text: str) -> None:
+    content.pop("encoding", None)
+    content.update(text=text, size=len(text.encode()))
+
+
+def find(entries: list[Entry], method: str, url: str, body: str | None,
+         headers: dict[str, str], *, strict: bool) -> dict[str, Any] | None:
+    """The recorded entry that answers this request.
+
+    Best first: same method, URL and body; then the same URL with another body
+    (not when strict); then, for loose entries, the URL without its query and
+    whatever the method. The latest recording wins a tie."""
+    headers = {k.lower(): v for k, v in headers.items()}
+    best, best_score = None, 0
+    clean = (scrub_url(url), scrub_body(body or ""))
+    for entry in entries:
+        req = entry.request
+        want_url, want_body = clean if entry.sanitized else (url, body or "")
+        same_method = (req.get("method") or "GET").upper() == method.upper()
+        if not all(k in headers and p.search(headers[k]) for k, p in entry.header_match.items()):
+            continue
+        if entry.post_json is not None:
+            try:
+                doc = json.loads(body or "")
+            except ValueError:
+                continue
+            if any(json_get(doc, path) != value for path, value in entry.post_json.items()):
+                continue
+            same_body = True
+        else:
+            same_body = ((req.get("postData") or {}).get("text") or "") == want_body
+        if entry.url_regex is not None:
+            same_url = bool(entry.url_regex.fullmatch(url))
+        else:
+            same_url = req["url"] == want_url
+        if same_url and same_method and (same_body or not strict):
+            score = 4 if same_body else 3
+        elif (entry.loose and entry.url_regex is None and (same_body or not strict)
+              and req["url"].partition("?")[0] == want_url.partition("?")[0]):
+            score = 2 if same_method else 1
+        else:
+            continue
+        if score >= best_score:
+            best, best_score = entry.data, score
+    return best
+
+
+# ────────────────────────────── sanitize ──────────────────────────────
+
+MARK = "REDACTED"
+
+_DROP_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "set-cookie2"}
+# Anywhere in a name …
+_SECRET_PART = re.compile(
+    r"passw|passphrase|passcode|secret|token|api_?key|access_?key|private_?key|credential|"
+    r"csrf|xsrf|signature|session_?id|card_?num|authorization", re.I)
+# … or as a whole word of it: "sid", but not "side".
+_SECRET_WORD = {"pwd", "pass", "auth", "sid", "sig", "jwt", "otp", "totp", "pin", "cvv", "cvc", "ssn",
+                "cpf", "cookie", "session", "sessid", "nonce", "email", "phone"}
+# Names that look secret and only describe one.
+_NOT_SECRET = re.compile(r"token_?type|(token|session|password)s?_?(count|length|limit|expiry|expires)"
+                         r"|expires_?in|max_tokens", re.I)
+_PATTERNS = [re.compile(p) for p in (
+    r"eyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*",                                # JWT
+    r"(?i:\b(?:bearer|basic)\s+)[\w.~+/=-]{8,}",
+    r"\b(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_]?[\w-]{16,}",        # API keys by prefix
+    r"\bgh[pousr]_\w{20,}|\bgithub_pat_\w{20,}|\bglpat-[\w-]{16,}|\bxox[a-z]-[\w-]{10,}",
+    r"\bAKIA[A-Z0-9]{16}\b|\bAIza[\w-]{30,}",
+    r"\+\d{1,3}[ .-]?\(?\d{1,4}\)?(?:[ .-]?\d{2,4}){2,4}\b",             # +55 11 91234-5678
+)]
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}(?:@|%40)[\w-]{1,63}(?:\.[\w-]{1,63})+")
+_CARD = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
+
+
+def _is_secret_name(name: str) -> bool:
+    if _NOT_SECRET.search(name):
+        return False
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    return bool(_SECRET_PART.search(re.sub(r"[^a-z0-9]+", "_", words))
+                or _SECRET_WORD & set(re.split(r"[^a-z0-9]+", words)))
+
+
+def _luhn(digits: str) -> bool:
+    total = 0
+    for i, d in enumerate(reversed(digits)):
+        n = int(d) * (2 if i % 2 else 1)
+        total += n - 9 if n > 9 else n
+    return total % 10 == 0
+
+
+def _scrub_text(text: str) -> str:
+    """Values that give themselves away by their shape."""
+    text = _EMAIL.sub("redacted@example.com", text)
+    for pattern in _PATTERNS:
+        text = pattern.sub(MARK, text)
+    return _CARD.sub(lambda m: MARK if _luhn(re.sub(r"\D", "", m[0])) else m[0], text)
+
+
+class _Scrubber:
+    """`seen` collects what stood under a secret name, so that the same value
+    can be removed wherever else it turns up."""
+
+    def __init__(self) -> None:
+        self.seen: set[str] = set()
+
+    def value(self, name: str, value: str) -> str:
+        if not _is_secret_name(name) or not value:
+            return _scrub_text(value)
+        self.seen.add(value)
+        return MARK
+
+    def pairs(self, query: str) -> str:
+        """a=b&c=d. Untouched when there is nothing to hide, encoding included."""
+        pairs = parse_qsl(query, keep_blank_values=True)
+        clean = [(k, self.value(k, v)) for k, v in pairs]
+        return query if clean == pairs else urlencode(clean)
+
+    def url(self, url: str) -> str:
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return _scrub_text(url)
+        fragment = self.pairs(parts.fragment) if "=" in parts.fragment else parts.fragment
+        if parts.password:
+            self.seen.add(unquote(parts.password))
+        return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], _scrub_text(parts.path),
+                           self.pairs(parts.query), fragment))
+
+    def tree(self, node: Any, secret: bool = False) -> Any:
+        if isinstance(node, dict):
+            return {k: self.tree(v, secret or _is_secret_name(k)) for k, v in node.items()}
+        if isinstance(node, list):
+            return [self.tree(v, secret) for v in node]
+        if isinstance(node, str):
+            if secret and node:
+                self.seen.add(node)
+                return MARK
+            return _scrub_text(node)
+        if secret and isinstance(node, (int, float)) and not isinstance(node, bool):
+            self.seen.add(str(node))
+            return 0
+        return node
+
+    def body(self, text: str) -> str:
+        with_json = text.lstrip()[:1] in ("{", "[")
+        if with_json:
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                pass
+            else:
+                clean = self.tree(doc)
+                return text if clean == doc else json.dumps(clean, ensure_ascii=False)
+        if re.fullmatch(r"[\w.\[\]%+-]+=[^\s<>]*", text):
+            return self.pairs(text)
+
+        def named(m: re.Match[str]) -> str:
+            return m["head"] + self.value(m["name"], m["value"]) + m["tail"]
+
+        # Secrets inside scripts, hidden inputs and multipart forms. Every repeat
+        # is bounded: bodies can hold megabytes without a single space.
+        for pattern in (
+            r"""(?P<head>(?<![\w-])(?P<name>[\w-]{1,64})["']?\s{0,9}[:=]\s{0,9}(?P<q>["']))(?P<value>(?:(?!(?P=q))[^\\\n]|\\.){0,4096})(?P<tail>(?P=q))""",
+            r"""(?P<head><(?:input|meta)\b[^>]{0,500}?\bname=["']?(?P<name>[\w.\[\]-]+)["']?[^>]{0,500}?\b(?:value|content)=(?P<q>["']))(?P<value>.{0,4096}?)(?P<tail>(?P=q))""",
+            r"""(?P<head><(?:input|meta)\b[^>]{0,500}?\b(?:value|content)=(?P<q>["']))(?P<value>[^"'>]{0,4096})(?P<tail>(?P=q)[^>]{0,500}?\bname=["']?(?P<name>[\w.\[\]-]+))""",
+            r"""(?P<head>name="(?P<name>[^"]+)"\r?\n(?:[^\r\n]{1,500}\r?\n){0,8}\r?\n)(?P<value>.{0,4096}?)(?P<tail>\r?\n--)""",
+        ):
+            text = re.sub(pattern, named, text, flags=re.S if "name=\"(?P" in pattern else 0)
+        return _scrub_text(text)
+
+
+def scrub_url(url: str) -> str:
+    return _Scrubber().url(url)
+
+
+def scrub_body(text: str) -> str:
+    return _Scrubber().body(text)
+
+
+def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict[str, Any], dict[str, int]]:
+    """A copy that is safer to commit, plus what could not be checked.
+
+    Removed: cookies, Authorization, values under secret-looking names (headers,
+    query, JSON, forms, inline scripts) and every other copy of them, tokens and
+    API keys by shape, emails, card numbers, +country phone numbers, `redact`."""
+    out = copy.deepcopy(har)
+    scrub = _Scrubber()
+    extra = [re.compile(p) for p in redact or []]
+    binary = 0
+
+    def headers(items: list[dict[str, str]]) -> list[dict[str, str]]:
+        kept = []
+        for h in items or []:
+            name, value = h["name"].lower(), h["value"]
+            if name in _DROP_HEADERS:
+                if "cookie" in name:
+                    parts = value.split(";") if name == "cookie" else re.split(r"[;\n]", value)[:1]
+                    scrub.seen.update(p.partition("=")[2].strip() for p in parts)
+                else:
+                    scrub.seen.add(value.partition(" ")[2] or value)
+                continue
+            value = scrub.url(value) if "://" in value[:12] else scrub.value(h["name"], value)
+            kept.append({**h, "value": value})
+        return kept
+
+    for entry in out.get("log", {}).get("entries", []):
+        req, resp = entry.get("request") or {}, entry.get("response") or {}
+        for part in (req, resp):
+            scrub.seen.update(str(c.get("value", "")) for c in part.get("cookies") or [])
+            part["cookies"] = []
+            part["headers"] = headers(part.get("headers") or [])
+        if req.get("url"):
+            req["url"] = scrub.url(req["url"])
+        for q in req.get("queryString") or []:
+            q["value"] = scrub.value(q["name"], q["value"])
+        if resp.get("redirectURL"):
+            resp["redirectURL"] = scrub.url(resp["redirectURL"])
+        post = req.get("postData") or {}
+        if post.get("text"):
+            post["text"] = scrub.body(post["text"])
+            req["bodySize"] = len(post["text"].encode())
+        for p in post.get("params") or []:
+            p["value"] = scrub.value(p["name"], p.get("value") or "")
+        content = resp.get("content") or {}
+        if content.get("text"):
+            text = _body_text(content)
+            if text is None:
+                binary += 1
+            elif (clean := scrub.body(text)) != text:
+                _put_text(content, clean)
+                resp["headers"] = [h for h in resp["headers"] if h["name"].lower() != "content-length"]
+
+    # Longest first, or a short secret inside a long one would split it.
+    # Under 6 characters it would hit ordinary text ("1", "true").
+    copies = sorted({form for v in scrub.seen if len(v) >= 6 and v != MARK
+                     for form in (v, quote(v, safe=""), json.dumps(v)[1:-1])}, key=len, reverse=True)
+
+    def sweep(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {k: v if k == "text" and node.get("encoding") == "base64" else sweep(v)
+                    for k, v in node.items()}
+        if isinstance(node, list):
+            return [sweep(v) for v in node]
+        if isinstance(node, str):
+            for secret in copies:
+                node = node.replace(secret, MARK)
+            for pattern in extra:
+                node = pattern.sub(MARK, node)
+        return node
+
+    out = sweep(out)
+    out.setdefault("log", {})["_sanitized"] = True
+    return out, {"values_removed": len(scrub.seen), "binary_bodies_unchecked": binary}

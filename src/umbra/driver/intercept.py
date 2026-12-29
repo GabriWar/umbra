@@ -32,8 +32,8 @@ Per-rule extras:
     enabled     bool — pause without delete
 
 HAR record: capture every paused req+resp pair into a HAR-1.2-shaped buffer.
-HAR replay: load HAR JSON, install a fallthrough that serves from it (method+url
-key, optional `loose` URL-only fallback for query-string drift).
+HAR replay: load HAR JSON, install a fallthrough that serves from it. Matching,
+per-entry rules and sanitizing live in umbra.driver.har.
 """
 from __future__ import annotations
 
@@ -43,9 +43,11 @@ import contextlib
 import json
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from umbra.driver import har
 from umbra.driver.sandbox import HandlerError, HandlerSandbox
 
 
@@ -207,8 +209,9 @@ class RouteEngine:
         self.har_entries: list[dict[str, Any]] = []
         self._har_pending: dict[str, dict[str, Any]] = {}
         # HAR replay corpus
-        self.har_replay_index: dict[tuple[str, str], dict[str, Any]] = {}
-        self.har_replay_loose_index: dict[str, dict[str, Any]] = {}
+        self.har_replay: list[har.Entry] = []
+        self.har_strict = False  # fail what the corpus can't answer
+        self.har_misses: deque[str] = deque(maxlen=50)
         # Tracks request_id → rule_id for rules that need cross-stage data
         # (e.g., capture > 0 on a request-stage action — body comes at response).
         self._request_owners: dict[str, str] = {}
@@ -260,7 +263,7 @@ class RouteEngine:
 
         need_response = (
             any(r.needs_response_stage and r.enabled for r in self.rules)
-            or bool(self.har_replay_index)
+            or bool(self.har_replay)
             or self.har_recording
         )
         wanted: set[str] = {"Request"}
@@ -302,25 +305,18 @@ class RouteEngine:
             }
         }
 
-    def har_load(self, data: dict[str, Any], *, loose: bool = False) -> int:
-        entries = data.get("log", {}).get("entries", [])
-        n = 0
-        for e in entries:
-            req = e.get("request", {})
-            url = req.get("url")
-            method = (req.get("method") or "GET").upper()
-            if not url:
-                continue
-            self.har_replay_index[(method, url)] = e
-            if loose:
-                self.har_replay_loose_index[url] = e
-            n += 1
-        return n
+    def har_load(self, data: dict[str, Any], *, loose: bool = False, strict: bool = False,
+                 rules: list[dict[str, Any]] | None = None) -> int:
+        entries = har.load(data, loose=loose, rules=rules)
+        self.har_replay += entries
+        self.har_strict = strict
+        return len(entries)
 
     def har_clear_replay(self) -> int:
-        n = len(self.har_replay_index)
-        self.har_replay_index.clear()
-        self.har_replay_loose_index.clear()
+        n = len(self.har_replay)
+        self.har_replay.clear()
+        self.har_strict = False
+        self.har_misses.clear()
         return n
 
     # ── handler ────────────────────────────────────────────────────────
@@ -434,14 +430,22 @@ class RouteEngine:
                 return
 
         # ── HAR replay (request stage fallthrough) ───────────────────
-        if not is_response and self.har_replay_index:
-            entry = (self.har_replay_index.get((method.upper(), url))
-                     or self.har_replay_loose_index.get(url))
+        if not is_response and (self.har_replay or self.har_strict):
+            entry = har.find(self.har_replay, method, url, _post_text(req), headers,
+                             strict=self.har_strict)
             if entry:
                 try:
                     await self._serve_from_har(rid, entry)
+                    return
                 except Exception:  # noqa: BLE001
-                    await self._passthrough(event, is_response)
+                    if not self.har_strict:
+                        await self._passthrough(event, is_response)
+                        return
+            if self.har_strict:
+                self.har_misses.append(f"{method} {url}")
+                with contextlib.suppress(Exception):
+                    await tab.send(cdp.fetch.fail_request(
+                        request_id=rid, error_reason=cdp.network.ErrorReason.INTERNET_DISCONNECTED))
                 return
 
         # ── default: pass through ────────────────────────────────────
@@ -716,14 +720,14 @@ def _post_text(req: Any) -> str | None:
 
 
 def _build_har_request(req: Any, headers: dict[str, str]) -> dict[str, Any]:
-    post = getattr(req, "post_data", None)
+    post = _post_text(req)
     return {
         "method": req.method, "url": req.url,
         "httpVersion": "HTTP/1.1",
         "headers": [{"name": k, "value": v} for k, v in headers.items()],
         "queryString": [], "cookies": [],
         "headersSize": -1,
-        "bodySize": len(post) if post else -1,
+        "bodySize": len(post.encode()) if post else -1,
         "postData": ({"mimeType": "application/octet-stream", "text": post}
                       if post else None),
     }

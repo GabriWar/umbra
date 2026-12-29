@@ -175,7 +175,8 @@ INTERCEPT / MOCK / SPY ON NETWORK
   → `har_record_start`    buffer every paused req+resp into HAR-1.2
   → `har_dump`            return / write HAR (path= for byte-exact disk write)
   → `har_replay_load`     load HAR → matching requests fulfilled from corpus
-                          (loose=True to match URL only, ignoring method)
+                          (loose=True: ignore query string and method; strict=True:
+                          nothing reaches the network; rules=[...] match/edit entries)
   Common uses:  stub flaky 3rd-party APIs; offline replay of recorded sessions;
                 inject auth tokens via continue+headers; forge admin role via
                 modify+body_replace; chaos-test w/ block(NameNotResolved) /
@@ -2380,7 +2381,8 @@ async def route_list(tab_id: str) -> dict[str, Any]:
         "routes": eng.list_dicts(),
         "stages": sorted(eng._enabled_stages),
         "har_recording": eng.har_recording,
-        "har_replay_loaded": len(eng.har_replay_index),
+        "har_replay_loaded": len(eng.har_replay),
+        **({"har_strict": True, "har_misses": list(eng.har_misses)} if eng.har_strict else {}),
     })
 
 
@@ -2410,10 +2412,19 @@ async def har_record_stop(tab_id: str) -> dict[str, Any]:
 @mcp.tool()
 async def har_dump(tab_id: str, path: str | None = None,
                     clear: bool = False, max_str: int = 8000,
-                    max_list: int = 500) -> dict[str, Any]:
+                    max_list: int = 500, sanitize: bool = False,
+                    redact: list[str] | None = None) -> dict[str, Any]:
     """Return recorded HAR. With `path`, write full JSON to disk (no truncation, no
     _compact) and return summary. Without `path`, returns the HAR inline through
     `_compact` w/ tunable `max_str` (per body) and `max_list` (entry count).
+
+    `sanitize=True` before committing a HAR: removes cookies and Authorization,
+    values under secret-looking names (headers, query, JSON, forms, inline scripts)
+    and every other copy of them, tokens/API keys by shape, emails, card numbers and
+    +country phone numbers. `redact` adds your own regexes (names, addresses, ids it
+    can't know about). Still replays: live URLs and bodies are cleaned the same way
+    before comparing. Binary bodies are kept unchecked and counted. Read it through
+    before you publish it: this finds secrets by name and shape, not by meaning.
 
     For full-fidelity inline dump, raise both caps OR write to disk. Disk write
     is byte-exact.
@@ -2421,10 +2432,16 @@ async def har_dump(tab_id: str, path: str | None = None,
     Ex: har_dump('t0') → {"_untrusted":true,"har":{...},"entries":42}
     Ex: har_dump('t0', path='/tmp/session.har', clear=True)
         → {"wrote":"/tmp/session.har","bytes":98231,"entries":42,"cleared":true}
+    Ex: har_dump('t0', path='tests/checkout.har', sanitize=True, redact=['Ana Souza'])
+        → {"wrote":"...","entries":42,"sanitized":{"values_removed":9,"binary_bodies_unchecked":1}}
     Ex: har_dump('t0', max_str=50000)  # don't truncate JSON bodies up to 50KB"""
     eng = _get_route(tab_id)
     har = eng.har_dump()
     n = len(eng.har_entries)
+    report: dict[str, Any] = {}
+    if sanitize or redact:
+        from umbra.driver.har import sanitize as sanitize_har
+        har, report["sanitized"] = sanitize_har(har, redact)
     if path:
         from pathlib import Path
         text = json.dumps(har)
@@ -2432,25 +2449,41 @@ async def har_dump(tab_id: str, path: str | None = None,
         if clear:
             eng.har_entries.clear()
         return _compact({"wrote": path, "bytes": len(text),
-                          "entries": n, "cleared": clear})
+                          "entries": n, "cleared": clear, **report})
     if clear:
         eng.har_entries.clear()
-    return _compact({"_untrusted": True, "har": har, "entries": n, "cleared": clear},
+    return _compact({"_untrusted": True, "har": har, "entries": n, "cleared": clear, **report},
                      max_str=max_str, max_list=max_list)
 
 
 @mcp.tool()
 async def har_replay_load(tab_id: str, path: str | None = None,
                             har_json: str | None = None,
-                            loose: bool = False, clear_existing: bool = False) -> dict[str, Any]:
+                            loose: bool = False, clear_existing: bool = False,
+                            strict: bool = False,
+                            rules: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Load a HAR file (path) or raw JSON string (har_json) into the replay corpus.
-    Subsequent matching requests (method+url, or url-only when loose=True) are fulfilled
-    from the HAR entry instead of hitting the network. Replay is fallthrough — it only
-    fires on requests no `route_add` rule already matched.
+    Matching requests are answered from it instead of the network, unless a
+    `route_add`/`route_handler` rule took them first. Same method + URL matches, and
+    an entry with the same request body is preferred (GraphQL: one URL, many queries).
+
+    `loose=True`: the query string and the method may differ.
+    `strict=True`: nothing reaches the network. A request the HAR can't answer, or
+    that only differs in its body, fails and is listed in route_list `har_misses`.
+
+    `rules`: change how single entries match or what they answer. Each names its
+    `entry` (index, or part of the recorded URL) plus any of
+      url_regex     replaces the exact URL (fullmatch) — session ids in a path
+      post_json     {path: value} the JSON body must hold; the rest may differ
+      header_match  {name: regex}
+      status, headers, body_replace [[regex, repl], ...], set_json {path: value}
+    Paths look like 'variables.items[0].id'.
 
     Ex: har_replay_load('t0', path='/tmp/session.har') → {"loaded":42,"loose":false}
-    Ex: har_replay_load('t0', har_json='{"log":{"entries":[...]}}', loose=True)
-    → {"loaded":N,"loose":true,"total_loaded":N}"""
+    Ex: har_replay_load('t0', path='shop.har', strict=True, rules=[
+          {'entry':'/graphql','post_json':{'operationName':'Cart'},'set_json':{'data.cart.total':0}},
+          {'entry':'/s/abc123/items','url_regex':r'https://shop\\.test/s/\\w+/items'}])
+    → {"loaded":N,"loose":false,"strict":true,"total_loaded":N}"""
     eng = _get_route(tab_id)
     if clear_existing:
         eng.har_clear_replay()
@@ -2462,10 +2495,13 @@ async def har_replay_load(tab_id: str, path: str | None = None,
     else:
         raise ValueError("pass path= or har_json=")
     data = load_har_text(text)
-    n = eng.har_load(data, loose=loose)
+    try:
+        n = eng.har_load(data, loose=loose, strict=strict, rules=rules)
+    except ValueError as e:
+        raise ToolError(f"HAR not loaded: {e}") from e
     await eng.ensure_wired()
-    return _compact({"loaded": n, "loose": loose,
-                      "total_loaded": len(eng.har_replay_index)})
+    return _compact({"loaded": n, "loose": loose, **({"strict": True} if strict else {}),
+                      "total_loaded": len(eng.har_replay)})
 
 
 @mcp.tool()
@@ -2942,7 +2978,7 @@ async def _stale_pages(browser_id: str) -> list[str]:
         eng = _state["routes"].get(tid)
         if e["browser_id"] != browser_id or eng is None:
             continue
-        if (eng.har_replay_index or eng.har_recording
+        if (eng.har_replay or eng.har_strict or eng.har_recording
                 or not all(vault_guard.route_is_safe(r) for r in eng.rules)):
             stale.append(f"{tid} (route rules other than plain block, or HAR record/"
                          "replay: route_remove / har_record_stop / har_clear first)")

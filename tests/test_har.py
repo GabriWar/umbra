@@ -1,0 +1,156 @@
+"""HAR matching, editing and sanitizing without a browser."""
+
+from __future__ import annotations
+
+import base64
+import json
+import time
+from urllib.parse import quote
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from umbra.driver import har
+
+
+def entry(url, method="GET", post=None, body="{}", req_headers=(), resp_headers=(), **content):
+    return {"request": {"method": method, "url": url, "headers": [{"name": k, "value": v} for k, v in req_headers],
+                        "queryString": [], "cookies": [], "postData": {"text": post} if post else None},
+            "response": {"status": 200, "headers": [{"name": k, "value": v} for k, v in resp_headers],
+                         "cookies": [], "redirectURL": "", "content": {"text": body, **content}}}
+
+
+def log(*entries):
+    return {"log": {"version": "1.2", "entries": list(entries)}}
+
+
+def ask(entries, url, method="GET", body=None, headers=None, strict=False):
+    found = har.find(entries, method, url, body, headers or {}, strict=strict)
+    return found and found["response"]["content"]["text"]
+
+
+def test_matching_prefers_the_closest_entry():
+    data = log(entry("http://a/g", "POST", '{"q":1}', "one"), entry("http://a/g", "POST", '{"q":2}', "two"),
+               entry("http://a/x?t=1", body="x"))
+    exact, loose = har.load(data), har.load(data, loose=True)
+    assert ask(exact, "http://a/g", "POST", '{"q":1}') == "one"
+    assert ask(exact, "http://a/g", "POST", '{"q":9}') == "two"
+    assert ask(exact, "http://a/g", "POST", '{"q":9}', strict=True) is None
+    assert ask(exact, "http://a/g") is None
+    assert ask(exact, "http://a/x?t=2") is None
+    assert ask(loose, "http://a/x?t=2") == ask(loose, "http://a/x", "HEAD") == "x"
+
+
+def test_rules_match_by_pattern_body_and_header():
+    data = log(entry("http://a/s/abc/items", body="items"), entry("http://a/g", "POST", '{"op":"Cart","v":{"ids":[7]}}', "cart"),
+               entry("http://a/g", "POST", '{"op":"User"}', "user"), entry("http://a/me", body="ana"))
+    entries = har.load(data, rules=[
+        {"entry": 0, "url_regex": r"http://a/s/\w+/items"}, {"entry": 1, "post_json": {"op": "Cart", "$.v.ids[0]": 7}},
+        {"entry": "/me", "header_match": {"X-User": "^ana$"}}])
+    assert ask(entries, "http://a/s/zzz/items", strict=True) == "items"
+    assert ask(entries, "http://a/g", "POST", '{"op":"Cart","v":{"ids":[7]},"now":123}', strict=True) == "cart"
+    assert ask(entries, "http://a/g", "POST", '{"op":"Cart","v":{"ids":[8]}}', strict=True) is None
+    assert ask(entries, "http://a/me", headers={"x-user": "ana"}) == "ana"
+    assert ask(entries, "http://a/me", headers={"x-user": "bob"}) is None
+
+
+def test_rules_edit_the_answer_and_leave_the_file_alone():
+    data = log(entry("http://a/1", body='{"cart":{"items":[{"n":"é"}],"total":5}}', resp_headers=[
+        ("Content-Length", "40"), ("X-A", "1"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]))
+    before = json.dumps(data)
+    [e] = har.load(data, rules=[{"entry": 0, "status": 503, "headers": {"x-a": "2"},
+                                 "body_replace": [["é", "è"]], "set_json": {"cart.items[0].id": 1, "cart.total": 0}}])
+    response = e.data["response"]
+    assert response["status"] == 503
+    assert json.loads(response["content"]["text"]) == {"cart": {"items": [{"n": "è", "id": 1}], "total": 0}}
+    assert [(h["name"], h["value"]) for h in response["headers"]] == [
+        ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2"), ("x-a", "2")]
+    assert json.dumps(data) == before
+
+
+@pytest.mark.parametrize(("rule", "error"), [
+    ({"entry": "nope"}, "matches nothing"), ({"entry": 9}, "matches nothing"), ({}, "matches nothing"),
+    ({"entry": 0, "url_regexp": "x"}, "unknown rule keys"), ({"entry": 0, "set_json": {"a.b": 1}}, "no 'a.b'"),
+    ({"entry": 1, "body_replace": [["a", "b"]]}, "binary")])
+def test_bad_rules_are_reported(rule, error):
+    binary = base64.b64encode(b"\xff\xfe").decode()
+    with pytest.raises(ValueError, match=error):
+        har.load(log(entry("http://a/1"), entry("http://a/2", body=binary, encoding="base64")), rules=[rule])
+
+
+secret = st.text("abcdefghjkmnpqrstuvwxyzABCDEFGH23456789", min_size=12, max_size=30).map(lambda s: "Zq" + s)
+# Every way a secret shows up in one recorded exchange, always named as one.
+PLACES = {
+    "authorization": lambda s: entry("http://a/1", req_headers=[("Authorization", f"Bearer {s}")]),
+    "cookie": lambda s: entry("http://a/1", req_headers=[("cookie", f"theme=dark; sid={s}")]),
+    "set-cookie": lambda s: entry("http://a/1", resp_headers=[("Set-Cookie", f"sid={s}; Path=/; HttpOnly")]),
+    "header": lambda s: entry("http://a/1", req_headers=[("X-Api-Key", s)]),
+    "query": lambda s: entry(f"http://a/1?page=2&access_token={s}"),
+    "fragment": lambda s: entry(f"http://a/cb#id_token={s}&state=1"),
+    "userinfo": lambda s: entry(f"http://bob:{s}@a/1"),
+    "location": lambda s: entry("http://a/1", resp_headers=[("Location", f"http://b/?code=1&token={s}")]),
+    "json body": lambda s: entry("http://a/1", "POST", json.dumps({"user": {"newPassword": s}})),
+    "json list": lambda s: entry("http://a/1", body=json.dumps([{"tokens": ["x", {"v": s}]}])),
+    "form": lambda s: entry("http://a/1", "POST", f"user=bob%26co&password={quote(s)}"),
+    "multipart": lambda s: entry("http://a/1", "POST", f'--b\r\nContent-Disposition: form-data; name="password"\r\n\r\n{s}\r\n--b--'),
+    "hidden input": lambda s: entry("http://a/1", body=f'<form><input type="hidden" name="csrf_token" value="{s}"></form>'),
+    "hidden input, value first": lambda s: entry("http://a/1", body=f'<input value="{s}" name="csrf_token">'),
+    "meta": lambda s: entry("http://a/1", body=f'<meta name="csrf-token" content="{s}">'),
+    "script": lambda s: entry("http://a/1", body=f"<script>window.cfg = {{apiKey: '{s}', debug: true}}</script>"),
+    "script json": lambda s: entry("http://a/1", body=f'<script>x({{"sessionToken":"{s}"}})</script>'),
+    "base64 body": lambda s: entry("http://a/1", body=base64.b64encode(json.dumps({"token": s}).encode()).decode(), encoding="base64"),
+}
+
+
+@given(place=st.sampled_from(sorted(PLACES)), value=secret)
+def test_a_secret_is_gone_from_everywhere(place, value):
+    # It also comes back under a harmless name, in a path and in a script.
+    echo = entry(f"http://a/u/{value}/x", body=json.dumps({"note": f"hi {value}"}))
+    clean, _ = har.sanitize(log(PLACES[place](value), echo))
+    text = json.dumps(clean)
+    decoded = "".join(har._body_text(e["response"]["content"]) for e in clean["log"]["entries"])
+    assert value not in text and value not in decoded
+
+
+@pytest.mark.parametrize("value", [
+    "ana.souza+x@mail.example.org", "4111 1111 1111 1111", "+55 11 91234-5678",
+    "eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl", "ghp_" + "a1" * 18, "sk-proj-" + "b2" * 12, "AKIA" + "Q" * 16])
+def test_personal_data_and_keys_are_found_by_shape(value):
+    clean, _ = har.sanitize(log(entry("http://a/1", body=f"<p>contact {value} now</p>")))
+    body = clean["log"]["entries"][0]["response"]["content"]["text"]
+    assert value not in body and body.startswith("<p>contact ") and body.endswith(" now</p>")
+
+
+def test_ordinary_data_survives():
+    body = ('{"token_type":"bearer","expires_in":3600,"author":"Machado","sessionCount":3,"side":"left",'
+            '"orderId":"1234567890123","passed":true,"created":"2026-12-28T10:00:00Z","keyboard":"us"}')
+    data = log(entry("http://a/list?page=2&sort=a%2Cb", body=body, req_headers=[("Accept", "text/html, */*")]))
+    clean, report = har.sanitize(data)
+    assert clean["log"].pop("_sanitized")
+    assert clean == data and report == {"values_removed": 0, "binary_bodies_unchecked": 0}
+
+
+def test_redact_and_binary_report():
+    data = log(entry("http://a/1", body="for Ana Souza"), entry("http://a/2", body="//4A", encoding="base64"))
+    clean, report = har.sanitize(data, redact=["Ana S\\w+"])
+    assert clean["log"]["entries"][0]["response"]["content"]["text"] == "for REDACTED"
+    assert clean["log"]["entries"][1]["response"]["content"]["text"] == "//4A"
+    assert report["binary_bodies_unchecked"] == 1
+
+
+@given(old=secret, new=secret)
+def test_a_sanitized_har_still_answers_a_new_session(old, new):
+    url, post = "http://a/1?q=x&access_token={}", '{{"op":"Me","password":"{}"}}'
+    clean, _ = har.sanitize(log(entry(url.format(old), "POST", post.format(old), "me"), entry("http://a/1?q=y", "POST", "{}", "other")))
+    entries = har.load(clean)
+    assert ask(entries, url.format(new), "POST", post.format(new), strict=True) == "me"
+
+
+@pytest.mark.parametrize("body", [
+    "a" * 400_000, "a='" * 130_000, "<input " * 60_000, "1 " * 200_000, "a.b@" * 100_000,
+    'name="x"\r\n' * 40_000, "var a={b:'c'};" * 30_000], ids=lambda b: b[:8].strip())
+def test_large_bodies_are_cleaned_in_reasonable_time(body):
+    start = time.perf_counter()
+    har.scrub_body(body)
+    assert time.perf_counter() - start < 5
