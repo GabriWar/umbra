@@ -227,6 +227,15 @@ def _scrub_text(text: str) -> str:
     return _CARD.sub(lambda m: MARK if _luhn(re.sub(r"\D", "", m[0])) else m[0], text)
 
 
+def _plain(text: str) -> str:
+    """Without escapes and spacing, to compare what two texts say."""
+    for _ in range(3):
+        text = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text)
+        text = html.unescape(unquote(text))
+    text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return re.sub(r"\\+[nrt]|[\s\\+]", "", text)
+
+
 class _Scrubber:
     """`seen` collects what stood under a secret name, so that the same value
     can be removed wherever else it turns up."""
@@ -234,7 +243,6 @@ class _Scrubber:
     def __init__(self, extra: Iterable[re.Pattern[str]] = ()) -> None:
         self.seen: set[str] = set()
         self._extra = tuple(extra)
-        self.hits = [0] * len(self._extra)  # what `redact` patterns removed
         self._depth = 0
 
     def text(self, text: str) -> str:
@@ -242,24 +250,30 @@ class _Scrubber:
         return _scrub_text(self._redact(text))
 
     def _redact(self, text: str) -> str:
-        for i, pattern in enumerate(self._extra):
-            text, n = pattern.subn(MARK, text)
-            self.hits[i] += n
+        for pattern in self._extra:
+            text = pattern.sub(MARK, text)
         return text
 
     def _secret(self, value: str) -> str:
-        self._redact(value)  # counted; all of it goes anyway
         self.seen.update((value, unquote(value)))
         return MARK
 
     def recorded(self, text: str) -> str | None:
-        """A whole body. None when `redact` matched it as recorded and the
-        match can't be accounted for after cleaning."""
-        self.hits = [0] * len(self._extra)
+        """A whole body. None when something `redact` matched in it as
+        recorded can still be read after cleaning."""
         clean = self.body(text)
         if clean == text:
             return text  # sanitize() still runs the patterns over it
-        if any(sum(1 for m in p.finditer(text) if m[0]) > n for p, n in zip(self._extra, self.hits)):
+        left = _plain(clean.replace(MARK, " "))
+        readable: set[str] = set()
+        for match in {m[0] for p in self._extra for m in p.finditer(text) if m[0]}:
+            # The match itself, and each value in it: another rule may have
+            # changed one part and kept the pattern from matching the rest.
+            values = re.sub(r"""[\w-]+\\*["']\s*:""", " ", match)
+            readable.add(_plain(match))
+            readable.update(v for v in map(_plain, re.split(
+                r"""[\\"'{}\[\],:<>=&;]+(?!u[0-9a-fA-F]{4})""", values)) if len(v) >= 4)
+        if any(p and p in left for p in readable):
             return None
         return clean
 

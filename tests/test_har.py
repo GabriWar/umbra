@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import html
 import json
+import re
 import time
 from urllib.parse import quote
 
@@ -252,3 +253,39 @@ def test_redact_inside_a_secret_withholds_nothing():
     clean, report = har.sanitize(log(entry("http://a/1", body='{"password":"ana-1990","n":1}')), redact=["ana"])
     assert clean["log"]["entries"][0]["response"]["content"]["text"] == '{"password":"REDACTED","n":1}'
     assert "bodies_withheld" not in report
+
+
+@pytest.mark.parametrize(("body", "redact", "gone"), [
+    # One match is removed twice over, the other not at all: the totals agree.
+    (r'{"token":"SECRET","a":"Silva","b":{"c":"Silva"},"d":"x\u0041lma"}', [r"Silva|x\\u0041lma"], "xAlma"),
+    # The email rule changes half of a literal match and leaves the name.
+    ('{"token":"SECRET","firm":"Silva","mail":"ana@silva.example"}', ['"firm":"Silva","mail":"ana@silva.example"'], "Silva"),
+    ('{"token":"SECRET","n":{"age":42},"x":"a@b.co"}', ['"age":42'], '"age":42')])
+def test_every_single_match_is_accounted_for(body, redact, gone):
+    clean, _ = har.sanitize(log(entry("http://a/1", body=body)), redact=redact)
+    text = clean["log"]["entries"][0]["response"]["content"]["text"]
+    assert gone not in text and "SECRET" not in text
+
+
+def test_an_ordinary_pattern_keeps_the_rest_of_the_body():
+    body = '{"token":"SECRET","firm":"Silva & Co","other":{"firm":"Lima"},"note":"for Silva & Co"}'
+    for pattern in ("Silva & Co", r'"firm":"Silva[^"]*"'):
+        clean, report = har.sanitize(log(entry("http://a/1", body=body)), redact=[pattern, "Silva & Co"])
+        text = clean["log"]["entries"][0]["response"]["content"]["text"]
+        assert "Lima" in text and "Silva" not in text and "bodies_withheld" not in report
+
+
+@given(name=st.text(ODD + "ab1", min_size=4, max_size=12).map(lambda s: "Qx7" + s + "7xQ"),
+       ascii_only=st.booleans(), spaced=st.booleans(), depth=st.integers(0, 2))
+def test_what_redact_matched_is_never_left_readable(name, ascii_only, spaced, depth):
+    def dump(value):
+        return json.dumps(value, ensure_ascii=ascii_only, separators=(", ", ": ") if spaced else (",", ":"))
+    value = name
+    for _ in range(depth):
+        value = dump({"in": value})
+    body = dump({"token": "SECRET-1", "who": value, "mail": "a@b.co"})
+    recorded = name
+    for _ in range(depth + 1):  # the pattern as someone would copy it from the file
+        recorded = dump(recorded)[1:-1]
+    clean, _ = har.sanitize(log(entry("http://a/1", body=body)), redact=[re.escape(recorded)])
+    assert "Qx7" not in json.dumps(clean)
