@@ -8,8 +8,10 @@ import copy
 import html
 import json
 import re
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
@@ -227,13 +229,23 @@ def _scrub_text(text: str) -> str:
     return _CARD.sub(lambda m: MARK if _luhn(re.sub(r"\D", "", m[0])) else m[0], text)
 
 
-def _plain(text: str) -> str:
-    """Without escapes and spacing, to compare what two texts say."""
-    for _ in range(3):
-        text = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text)
-        text = html.unescape(unquote(text))
-    text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-    return re.sub(r"\\+[nrt]|[\s\\+]", "", text)
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _merge(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sorted, overlaps joined, empty ones dropped."""
+    out: list[tuple[int, int]] = []
+    for start, stop in sorted(spans):
+        if out and start < out[-1][1]:
+            out[-1] = (out[-1][0], max(stop, out[-1][1]))
+        elif stop > start:
+            out.append((start, stop))
+    return out
 
 
 class _Scrubber:
@@ -243,44 +255,62 @@ class _Scrubber:
     def __init__(self, extra: Iterable[re.Pattern[str]] = ()) -> None:
         self.seen: set[str] = set()
         self._extra = tuple(extra)
+        self.names: Counter[str] = Counter()  # secrets found, by name
+        self.withheld = 0
         self._depth = 0
 
     def text(self, text: str) -> str:
         """A decoded value, with no structure left that a match could break."""
-        return _scrub_text(self._redact(text))
-
-    def _redact(self, text: str) -> str:
         for pattern in self._extra:
             text = pattern.sub(MARK, text)
-        return text
+        return _scrub_text(text)
 
-    def _secret(self, value: str) -> str:
+    def _secret(self, name: str, value: str) -> str:
+        self.names[name] += 1
         self.seen.update((value, unquote(value)))
         return MARK
 
-    def recorded(self, text: str) -> str | None:
-        """A whole body. None when something `redact` matched in it as
-        recorded can still be read after cleaning."""
-        clean = self.body(text)
-        if clean == text:
-            return text  # sanitize() still runs the patterns over it
-        left = _plain(clean.replace(MARK, " "))
-        readable: set[str] = set()
-        for match in {m[0] for p in self._extra for m in p.finditer(text) if m[0]}:
-            # The match itself, and each value in it: another rule may have
-            # changed one part and kept the pattern from matching the rest.
-            values = re.sub(r"""[\w-]+\\*["']\s*:""", " ", match)
-            readable.add(_plain(match))
-            readable.update(v for v in map(_plain, re.split(
-                r"""[\\"'{}\[\],:<>=&;]+(?!u[0-9a-fA-F]{4})""", values)) if len(v) >= 4)
-        if any(p and p in left for p in readable):
-            return None
-        return clean
+    def recorded(self, clean: Callable[[str], str], text: str) -> str:
+        """clean(text) without anything `redact` matches in it as recorded.
+
+        The matches are cut out first: cleaning may write the text differently.
+        A cut can also take the name off a secret, which then looks harmless.
+        When fewer are found than before, nothing of the text is kept."""
+        if not self._extra:
+            return clean(text)
+        self.names.clear()
+        clean(text)
+        before = self.names.copy()
+        self.names.clear()
+        out = clean(self._cut(text))
+        if before - self.names:
+            self.withheld += 1
+            return MARK
+        return out
+
+    def _cut(self, text: str) -> str:
+        """All patterns look at the original, so none hides a match from another."""
+        is_json = text.lstrip()[:1] in ("{", "[") and _is_json(text)
+        out, end = [], 0
+        for start, stop in _merge(m.span() for p in self._extra for m in p.finditer(text)):
+            cut, mark = text[start:stop], MARK
+            if is_json and cut[0] == '"':  # took quotes along: put some back
+                if re.search(r'"\s{0,9}:', cut):
+                    mark = f'"{MARK}":0'
+                elif cut[-1] == '"' and len(cut) > 1:
+                    mark = f'"{MARK}"'
+            out += [text[end:start], mark]
+            end = stop
+        result = "".join([*out, text[end:]])
+        if is_json and not _is_json(result):  # a number: 42 → REDACTED
+            quoted = re.sub(rf"([:\[,]\s{{0,9}}){MARK}(?=\s{{0,9}}[,\]}}])", rf'\1"{MARK}"', result)
+            return quoted if _is_json(quoted) else result
+        return result
 
     def value(self, name: str, value: str) -> str:
         if not _is_secret_name(name) or not value:
             return self.body(value)
-        return self._secret(value)
+        return self._secret(name, value)
 
     def pairs(self, query: str) -> str:
         """a=b&c=d. Untouched when there is nothing to hide, encoding included."""
@@ -299,22 +329,22 @@ class _Scrubber:
         return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], self.text(parts.path),
                            self.pairs(parts.query), fragment))
 
-    def tree(self, node: Any, secret: bool = False) -> Any:
+    def tree(self, node: Any, secret: str = "") -> Any:
         if isinstance(node, dict):
             # {"name": "password", "value": "…"}
-            named = any(isinstance(node.get(k), str) and _is_secret_name(node[k])
-                        for k in ("name", "key", "id", "field"))
-            return {self.text(k): self.tree(v, secret or _is_secret_name(k)
-                                              or (named and k in ("value", "values", "content")))
+            named = next((node[k] for k in ("name", "key", "id", "field")
+                          if isinstance(node.get(k), str) and _is_secret_name(node[k])), "")
+            return {self.text(k): self.tree(v, secret or (k if _is_secret_name(k) else "")
+                                            or (named if k in ("value", "values", "content") else ""))
                     for k, v in node.items()}
         if isinstance(node, list):
             return [self.tree(v, secret) for v in node]
         if isinstance(node, str):
             if secret and node:
-                return self._secret(node)
+                return self._secret(secret, node)
             return self.body(node)
         if secret and isinstance(node, (int, float)) and not isinstance(node, bool):
-            self._secret(str(node))
+            self._secret(secret, str(node))
             return 0
         return node
 
@@ -330,10 +360,9 @@ class _Scrubber:
                     clean = self.tree(doc)
                     if clean == doc:
                         return text
-                    # Spaced as recorded, for patterns like '"name":"[^"]*"'.
                     spaced = re.search(r'"\s*:\s', text)
-                    out = self._redact(json.dumps(clean, ensure_ascii=False,
-                                                  separators=(", ", ": ") if spaced else (",", ":")))
+                    out = json.dumps(clean, ensure_ascii=False,
+                                     separators=(", ", ": ") if spaced else (",", ":"))
                     # The same JSON, and safe in whatever markup or script holds it.
                     for char in "<>&'\u2028\u2029":
                         out = out.replace(char, f"\\u{ord(char):04x}")
@@ -348,6 +377,7 @@ class _Scrubber:
         """Secrets inside scripts, markup, links and multipart forms."""
         def named(m: re.Match[str]) -> str:
             if m["value"] in ("", MARK):
+                self.names[m["name"]] += m["value"] == MARK and _is_secret_name(m["name"])
                 return m[0]
             if not _is_secret_name(m["name"]):  # data-user="{&quot;token&quot;: …"
                 plain = html.unescape(m["value"])
@@ -355,7 +385,7 @@ class _Scrubber:
                 if clean == plain:
                     return m[0]
                 return m["head"] + (html.escape(clean) if plain != m["value"] else clean) + m["tail"]
-            return m["head"] + self._secret(m["value"]) + m["tail"]
+            return m["head"] + self._secret(m["name"], m["value"]) + m["tail"]
 
         if re.search("[=:>]", text):
             for pattern in _NAMED:
@@ -424,7 +454,7 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
     out = copy.deepcopy(har)
     extra = [re.compile(p) for p in redact or []]
     scrub = _Scrubber(extra)
-    binary = withheld = 0
+    binary = 0
 
     def headers(items: list[dict[str, str]]) -> list[dict[str, str]]:
         kept = []
@@ -437,7 +467,8 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
                 else:
                     scrub.seen.add(value.partition(" ")[2] or value)
                 continue
-            value = scrub.url(value) if "://" in value[:12] and " " not in value else scrub.value(h["name"], value)
+            is_url = "://" in value[:12] and " " not in value
+            value = scrub.recorded(scrub.url if is_url else partial(scrub.value, h["name"]), value)
             kept.append({**h, "value": value})
         return kept
 
@@ -448,28 +479,23 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
             part["cookies"] = []
             part["headers"] = headers(part.get("headers") or [])
         if req.get("url"):
-            req["url"] = scrub.url(req["url"])
+            req["url"] = scrub.recorded(scrub.url, req["url"])
         for q in req.get("queryString") or []:
-            q["value"] = scrub.value(q["name"], q["value"])
+            q["value"] = scrub.recorded(partial(scrub.value, q["name"]), q["value"])
         if resp.get("redirectURL"):
-            resp["redirectURL"] = scrub.url(resp["redirectURL"])
+            resp["redirectURL"] = scrub.recorded(scrub.url, resp["redirectURL"])
         post = req.get("postData") or {}
         if post.get("text"):
-            clean = scrub.recorded(post["text"])
-            withheld += clean is None
-            post["text"] = MARK if clean is None else clean
+            post["text"] = scrub.recorded(scrub.body, post["text"])
             req["bodySize"] = len(post["text"].encode())
         for p in post.get("params") or []:
-            p["value"] = scrub.value(p["name"], p.get("value") or "")
+            p["value"] = scrub.recorded(partial(scrub.value, p["name"]), p.get("value") or "")
         content = resp.get("content") or {}
         if content.get("text"):
             text = _body_text(content)
             if text is None:
                 binary += 1
-            elif (clean := scrub.recorded(text)) is None:
-                withheld += 1
-                _put_text(content, MARK)
-            elif clean != text or content.get("encoding"):
+            elif (clean := scrub.recorded(scrub.body, text)) != text or content.get("encoding"):
                 _put_text(content, clean)  # as plain text, so that the sweep below sees it too
 
     # Longest first, or a short secret inside a long one would split it.
@@ -497,4 +523,4 @@ def sanitize(har: dict[str, Any], redact: list[str] | None = None) -> tuple[dict
             resp["headers"] = [h for h in resp["headers"] if h["name"].lower() != "content-length"]
     out.setdefault("log", {})["_sanitized"] = True
     return out, {"values_removed": len(scrub.seen), "binary_bodies_unchecked": binary,
-                 **({"bodies_withheld": withheld} if withheld else {})}
+                 **({"withheld": scrub.withheld} if scrub.withheld else {})}

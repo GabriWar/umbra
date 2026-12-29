@@ -2457,8 +2457,9 @@ async def har_dump(tab_id: str, path: str | None = None,
     and every other copy of them, tokens/API keys by shape, emails, card numbers and
     +country phone numbers. `redact` adds your own regexes (names, addresses, ids it
     can't know about). Still replays: live URLs and bodies are cleaned the same way
-    before comparing. Binary bodies are kept unchecked and counted. A body where a
-    `redact` match can't be removed cleanly is replaced whole (`bodies_withheld`). Read it through
+    before comparing. Binary bodies are kept unchecked and counted. A URL,
+    header or body where a `redact` match took the name off a secret is replaced
+    whole and counted in `withheld`. Read it through
     before you publish it: this finds secrets by name and shape, not by meaning.
 
     For full-fidelity inline dump, raise both caps OR write to disk. Disk write

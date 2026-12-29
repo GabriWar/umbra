@@ -238,21 +238,53 @@ def test_a_secret_full_of_backslashes_is_searched_quickly(value):
 def test_redact_may_span_names_and_values(body):
     clean, report = har.sanitize(log(entry("http://a/1", body=body)), redact=[r'"firm":\s*"[^"]*"'])
     text = clean["log"]["entries"][0]["response"]["content"]["text"]
-    assert "Silva" not in text and "SECRET" not in text and "bodies_withheld" not in report
+    assert "Silva" not in text and "SECRET" not in text and "withheld" not in report
 
 
-def test_a_match_that_got_lost_withholds_the_body():
-    body = '{"token":"SECRET",\n  "firm":"Silva \\u0026 Co"}'
-    clean, report = har.sanitize(log(entry("http://a/1", "POST", body, body)), redact=[r"Silva \\u0026 Co"])
+@pytest.mark.parametrize(("body", "redact"), [
+    ('{"password":1234,"n":1}', "pass"), ("a=1&pin=1234&b=2", "a=1&"), ('{"tokenCount":5,"token":77}', "Count|to(?=ken\":77)"),
+    (json.dumps({"in": '{"pin":1234,"firm":"Silva"}'}), r'Silva\\"')])
+def test_a_secret_that_lost_its_name_is_withheld(body, redact):
+    clean, report = har.sanitize(log(entry("http://a/1", "POST", body, body)), redact=[redact])
     e = clean["log"]["entries"][0]
     assert e["request"]["postData"]["text"] == e["response"]["content"]["text"] == "REDACTED"
-    assert report["bodies_withheld"] == 2
+    assert report["withheld"] == 2
+
+
+@pytest.mark.parametrize(("body", "redact", "want"), [
+    (r'{"pin":1,"a":"Silva \u0026 Co"}', r"Silva \\u0026 Co", {"pin": 0, "a": "REDACTED"}),
+    ('{"pin":1,"no":42,"x":[42,7]}', r"\b42\b", {"pin": 0, "no": "REDACTED", "x": ["REDACTED", 7]}),
+    ('{"pin":1,"no":"Al","x":2}', '"no":"Al"', {"pin": 0, "REDACTED": 0, "x": 2}),
+    (r'{"pin":1,"p":"C:\\new"}', r"C:\\\\new", {"pin": 0, "p": "REDACTED"})])
+def test_redact_cuts_the_recording_and_keeps_it_json(body, redact, want):
+    clean, report = har.sanitize(log(entry("http://a/1", body=body)), redact=[redact])
+    assert json.loads(clean["log"]["entries"][0]["response"]["content"]["text"]) == want
+    assert "withheld" not in report
+
+
+def test_redact_matches_urls_and_headers_as_recorded():
+    e = entry("http://a/1?who=Silva%20Co&token=abcdefgh", resp_headers=[("Location", "/x?who=Silva%20Co&token=abcdefgh")])
+    clean, _ = har.sanitize(log(e), redact=["Silva%20Co"])
+    assert "Silva" not in json.dumps(clean)
+
+
+def test_one_pattern_does_not_hide_a_match_from_another():
+    clean, _ = har.sanitize(log(entry("http://a/1", body='{"pin":1,"a":"Silva","b":"Lima"}')),
+                            redact=["Silva", '"a":"Silva","b":"Lima"'])
+    assert "Lima" not in json.dumps(clean)
+
+
+@pytest.mark.parametrize("filler", ["\\" * 200_000, "a" * 200_000, "x-" * 100_000])
+def test_redact_is_quick_on_long_runs(filler):
+    start = time.perf_counter()
+    har.sanitize(log(entry("http://a/1", body=json.dumps({"pin": 1, "firm": "Silva", "x": filler}))), redact=["Silva"])
+    assert time.perf_counter() - start < 5
 
 
 def test_redact_inside_a_secret_withholds_nothing():
     clean, report = har.sanitize(log(entry("http://a/1", body='{"password":"ana-1990","n":1}')), redact=["ana"])
     assert clean["log"]["entries"][0]["response"]["content"]["text"] == '{"password":"REDACTED","n":1}'
-    assert "bodies_withheld" not in report
+    assert "withheld" not in report
 
 
 @pytest.mark.parametrize(("body", "redact", "gone"), [
@@ -272,7 +304,7 @@ def test_an_ordinary_pattern_keeps_the_rest_of_the_body():
     for pattern in ("Silva & Co", r'"firm":"Silva[^"]*"'):
         clean, report = har.sanitize(log(entry("http://a/1", body=body)), redact=[pattern, "Silva & Co"])
         text = clean["log"]["entries"][0]["response"]["content"]["text"]
-        assert "Lima" in text and "Silva" not in text and "bodies_withheld" not in report
+        assert "Lima" in text and "Silva" not in text and "withheld" not in report
 
 
 @given(name=st.text(ODD + "ab1", min_size=4, max_size=12).map(lambda s: "Qx7" + s + "7xQ"),
