@@ -165,7 +165,7 @@ def test_a_sanitized_har_still_answers_a_new_session(old, new):
 
 
 @pytest.mark.parametrize("body", [
-    "a=" * 100_000, "[" * 200_000, "?a=" * 100_000, "<a>" * 100_000, 'a\\"' * 100_000,
+    "a=" * 100_000, "[" * 200_000, "?a=" * 100_000, "://a:" * 80_000, "://" + "a@" * 100_000, "<a>" * 100_000, 'a\\"' * 100_000,
     "a" * 400_000, "a='" * 130_000, "<input " * 60_000, "1 " * 200_000, "a.b@" * 100_000,
     'name="x"\r\n' * 40_000, "var a={b:'c'};" * 30_000], ids=lambda b: b[:8].strip())
 def test_large_bodies_are_cleaned_in_reasonable_time(body):
@@ -412,7 +412,7 @@ def test_url_credentials_leave_with_the_user_name():
     assert "-77" not in json.dumps(clean) and "pw-secret" not in json.dumps(clean)
 
 
-@pytest.mark.parametrize("login", ["bob:pw#TAIL-77", "bob:pw?x=TAIL-77", "tok-TAIL-77"])
+@pytest.mark.parametrize("login", ["bob:pw#TAIL-77", "bob:pw?x=TAIL-77", "tok-TAIL-77", "bob:pw@TAIL-77", "bob:pw@x@TAIL-77", "tok@TAIL-77"])
 @pytest.mark.parametrize("redact", [None, ["site"], ["pw"], ["tok"]])
 def test_url_logins_with_odd_passwords(login, redact):
     clean, _ = har.sanitize(log(entry("http://a/1", body=f"<p>http://{login}@site/x</p>")), redact=redact)
