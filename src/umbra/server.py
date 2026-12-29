@@ -693,9 +693,6 @@ async def attach_tab(target_id: str) -> dict[str, Any]:
 
     Ex: attach_tab('112') → {"tab_id":"t3","browser_id":"default"}"""
     bid, browser = await _extension_browser(None)
-    # Agent code from an earlier attach may still live in it: fill_secret must
-    # see it as stale until it is reloaded.
-    vault_guard.dirty_epoch[bid] = time.time() * 1000
     return _compact({"tab_id": _register_tab(bid, await browser.adopt(target_id)),
                      "browser_id": bid})
 
@@ -2987,6 +2984,8 @@ async def fill_secret(tab_id: str, name: str,
     open in this browser — reload or close those pages first (or log in from a
     fresh `browser_id`).
 
+    Always refused in the user's own Chrome (chromium="extension", attach_tab).
+
     `password_selector` may point at a plain text input (e.g. "set password"
     on an admin create-user form); without it only type=password is filled.
 
@@ -3006,6 +3005,11 @@ async def fill_secret(tab_id: str, name: str,
         vault_guard.audit(entry=name, tab=tab_id, origin=origin, result="refused", why=why)
         return _compact({"ok": False, "why": why, **extra})
 
+    # There, tabs outlive umbra's control (handed back, popups, the user's
+    # Cancel), so neither the hot-tab lock nor the stale-page check can hold.
+    if _state["browsers"][bid].options.chromium == "extension":
+        return refuse("fill_secret is not available in the user's own Chrome. Ask the user to "
+                      "sign in there, or use a normal spawn with another browser_id")
     try:
         st = await vault_fill.page_state(tab)
     except Exception:  # noqa: BLE001

@@ -151,6 +151,18 @@ async def test_options_a_running_chrome_cannot_apply_are_refused(chrome):
         await chrome("spawn", chromium="extension", proxy="http://1.2.3.4:8080")
 
 
+async def test_secrets_are_never_filled(chrome, site, monkeypatch):
+    def resolve(name):
+        pytest.fail("the secret was read")
+    monkeypatch.setattr(server.vault_store, "resolve", resolve)
+    [mine] = [x for x in (await chrome("user_tabs"))["tabs"] if x["url"] == site]
+    adopted = (await chrome("attach_tab", target_id=mine["target_id"]))["tab_id"]
+    spawned = (await chrome("spawn", url=site, chromium="extension"))["tab_id"]
+    for t in (adopted, spawned):
+        res = await chrome("fill_secret", tab_id=t, name="x")
+        assert not res["ok"] and "own Chrome" in res["why"]
+
+
 async def test_host_refuses_strangers(chrome, tmp_path):
     [record] = (tmp_path / ".umbra" / "bridge").glob("*.json")
     assert record.stat().st_mode & 0o077 == 0

@@ -584,6 +584,8 @@ attach_tab("1125417699")                            # drive one of them, no relo
 - `setup_downloads` moves the file after Chrome saves it, so turn off "Ask where to save each file".
 - Not available, because Chrome is already running: proxy, custom user agent, launch flags,
   headless, `stealth_mode="full"`. `spawn` refuses these instead of ignoring them.
+- `fill_secret` is refused here: your tabs outlive umbra's control, so it can't guarantee the
+  agent never reads the password. Sign in yourself, or use a normal `spawn`.
 - `chrome://` pages and the Web Store can't be driven: Chrome blocks extensions there.
 
 An agent using this acts as you on every site you're signed in to. For untrusted
