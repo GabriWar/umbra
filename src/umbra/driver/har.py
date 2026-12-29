@@ -287,7 +287,15 @@ class _Scrubber:
                 with contextlib.suppress(ValueError, RecursionError):
                     doc = json.loads(text)
                     clean = self.tree(doc)
-                    return text if clean == doc else json.dumps(clean, ensure_ascii=False)
+                    if clean == doc:
+                        return text
+                    out = json.dumps(clean, ensure_ascii=False)
+                    # Written as \u003c, it was protecting the markup or script
+                    # around it. These only occur inside JSON strings.
+                    for char in "<>&'\u2028\u2029":
+                        if char not in text:
+                            out = out.replace(char, f"\\u{ord(char):04x}")
+                    return out
             if re.fullmatch(r"[\w.\[\]%+-]+=[^\s<>]*", text):
                 return self.pairs(text)
             return self._names(text)

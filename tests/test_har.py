@@ -170,3 +170,16 @@ def test_large_bodies_are_cleaned_in_reasonable_time(body):
     start = time.perf_counter()
     har.scrub_body(body)
     assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize("page", [
+    """<script>f('{"token":"SECRET","bio":"\\u003c/script\\u003e\\u003cimg onerror=x\\u003e \\u0027+x+\\u0027 \\u0026"}')</script>""",
+    """<div data-u='{"token":"SECRET","bio":"\\u0027 onclick=x \\u003cb\\u003e"}'></div>""",
+    """<div data-u="{&quot;token&quot;:&quot;SECRET&quot;,&quot;bio&quot;:&quot;&lt;b&gt; &#39; \\u0022&quot;}"></div>"""],
+    ids=["script", "attribute", "entities"])
+def test_cleaning_never_unescapes_markup(page):
+    clean = har.scrub_body(page)
+    assert "SECRET" not in clean and "bio" in clean
+    for char in "<>'":
+        assert clean.count(char) == page.count(char)
+    assert clean.count('"') == page.count('"')
